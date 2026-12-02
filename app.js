@@ -2234,6 +2234,70 @@
     $('#dlBilling', el).onclick = async () => { if (await billingDialog(o)) render(); };
   };
 
+  // ---------- Návod (krátký návod pro všechny přímo v aplikaci) ----------
+  const GUIDE = [
+    { id: 'objednavka', icon: 'orders', who: 'Kancelář', title: 'Zadat objednávku', go: ['#/objednavky', 'Otevřít Objednávky'], steps: [
+      'Otevři <b>Objednávky</b> a klikni na <b>Nová objednávka</b>.',
+      'Vyber <b>sklad</b> (CZ nebo SK) a napiš <b>odběratele</b>.',
+      'Do pole <b>Text objednávky</b> vlož text z e-mailu, každou položku na nový řádek, a klikni na <b>Rozpoznat položky</b>.',
+      'Zkontroluj položky a množství. Řádek, který není zboží, smaž košem. Červené <b>nenalezeno</b> přiřaď tlačítkem s řetízkem.',
+      'Klikni na <b>Uložit objednávku</b>. Sklad ji hned uvidí v mobilu.'] },
+    { id: 'vychystani', icon: 'scan', who: 'Sklad', title: 'Vychystat objednávku', go: ['#/objednavky', 'Otevřít Objednávky'], steps: [
+      'V <b>Objednávkách</b> ťukni na objednávku.',
+      'Ťukni na položku. Zapne se kamera, namiř ji na čárový kód zboží.',
+      'Kód sedí: potvrď množství tlačítkem <b>OK</b>. Položka zezelená a zboží se odepíše ze skladu.',
+      'Obrazovka zčervená: bereš jiné zboží. Vrať ho na místo a potvrď.',
+      'Zboží na kila: zvaž každý kus a zapiš váhu, součet spočítá aplikace.',
+      'Když máš všechno, ťukni na zelené <b>Ukončeno – připraveno</b>.'] },
+    { id: 'paleta', icon: 'truck', who: 'Sklad a kancelář', title: 'Hotová paleta: štítek, místo, odvoz', go: ['#/sklad3d', 'Otevřít Sklad 3D'], steps: [
+      'Po ukončení dostane objednávka <b>místo pro paletu</b> (P1–P12 vpředu, Z1–Z15 vzadu). Postav paletu přesně tam.',
+      'Kancelář v objednávce vytiskne <b>Štítek na paletu</b>, <b>Dodací list</b> a <b>Fakturu</b>.',
+      'Kde která paleta stojí, ukáže <b>Sklad 3D</b>.',
+      'Když paleta odjede, ťukni v objednávce na <b>Vydáno / předáno</b>. Místo se uvolní.'] },
+    { id: 'prijem', icon: 'in', who: 'Sklad', title: 'Přijmout zboží', go: ['#/prijem', 'Otevřít Příjem'], steps: [
+      'Otevři <b>Příjem</b> a zkontroluj nahoře sklad (CZ nebo SK).',
+      'Ťukni na <b>Skenuj přijímané zboží</b> a naskenuj zboží nebo etiketu kartonu.',
+      'Zadej počet a datum trvanlivosti. Z etikety dodavatele se vyplní samo.',
+      'Rozbité nebo zkažené kusy zapiš tlačítkem <b>Zapsat poškozené / zkažené z této dodávky</b>.',
+      'Nakonec <b>Přijmout a uložit doklad</b>. Zboží přibude na skladě.'] },
+    { id: 'palety', icon: 'package', who: 'Kancelář a sklad', title: 'Slepý příjem palety', go: ['#/palety', 'Otevřít Slepý příjem palet'], steps: [
+      'Kancelář zadá ve <b>Slepém příjmu palet</b>, co má na paletě být a kolik.',
+      'Skladník vidí jen zboží, ne počet. Ťukne na paletu a naskenuje <b>každý karton jednou</b>.',
+      'Po <b>To je vše</b> aplikace ukáže, jestli počet sedí, chybí nebo přebývá.',
+      'Co nesedí, přepočítej. Pak <b>Naskladnit</b>.'] },
+    { id: 'skody', icon: 'alert', who: 'Sklad', title: 'Zapsat škodu', go: ['#/skody', 'Otevřít Škody'], steps: [
+      'Otevři <b>Škody</b> a ťukni na <b>Naskenovat poškozené zboží</b>.',
+      'Vyber důvod: rozbité, shnilé, prošlé nebo jiné.',
+      'Napiš počet, případně přidej fotku a poznámku.',
+      '<b>Zapsat do škod</b>. Zboží se hned odepíše ze skladu.'] },
+    { id: 'inventura', icon: 'list', who: 'Sklad', title: 'Inventura a přesun mezi sklady', go: ['#/inventura', 'Otevřít Inventuru'], steps: [
+      '<b>Inventura:</b> ťukni na <b>Skenovat a počítat</b> a skenuj zboží přímo u regálu. Každý sken je jeden kus, nebo zadej počet ručně.',
+      'Rozdíl proti evidenci vidíš hned. Až máš spočítáno, ťukni na <b>Uzavřít inventuru a srovnat stavy</b>.',
+      '<b>Přesun CZ ↔ SK:</b> otevři Přesun, zkontroluj směr, naskenuj zboží, zadej počet a ulož.'] },
+    { id: 'pomoc', icon: 'help', who: 'Všichni', title: 'Když něco nejde', steps: [
+      '<b>Kód nejde přečíst:</b> zapni v kameře svítilnu nebo napiš číslo kódu ručně pod kamerou.',
+      '<b>Špatně vydané množství:</b> u položky ťukni na tři tečky a vyber <b>Naskenovat a vydat znovu</b> nebo <b>Vrátit zpět na sklad</b>.',
+      '<b>Nahoře je modrá lišta „nová verze“:</b> ťukni na <b>Načíst</b>. Data zůstanou.',
+      '<b>Písmo je malé:</b> Nastavení → Vzhled → Velikost písma.',
+      '<b>Pracuješ v jiném skladu:</b> přepni CZ / SK tlačítkem nahoře.',
+      '<b>Nevíš si rady:</b> nic nemaž a zavolej Mikelovi. Všechno jde opravit.'] }
+  ];
+  routes['/navod'] = async (el, params) => {
+    setTitle('Návod');
+    const open = params.get('t');
+    el.innerHTML = `
+      <div class="guide">
+        <p class="guide-lead">Krátký návod na to, co se v aplikaci dělá nejčastěji. Vyber, co potřebuješ.</p>
+        ${GUIDE.map(g => `<details class="card guide-item" ${open === g.id ? 'open' : ''}>
+          <summary><span class="tile-ic">${I(g.icon)}</span><span class="guide-tx"><strong>${g.title}</strong><small>${g.who}</small></span></summary>
+          <ol class="guide-steps">${g.steps.map(s => `<li>${s}</li>`).join('')}</ol>
+          ${g.go ? `<a class="btn secondary" href="${g.go[0]}">${g.go[1]} →</a>` : ''}
+        </details>`).join('')}
+      </div>`;
+    // otevřená je vždy jen jedna kapitola, ať je obrazovka přehledná
+    $$('.guide-item', el).forEach(d => d.addEventListener('toggle', () => { if (d.open) $$('.guide-item', el).forEach(o => { if (o !== d) o.open = false; }); }));
+  };
+
   // ---------- Historie ----------
   let histFilter = 'all', histWh = 'all';
   routes['/historie'] = async (el) => {
