@@ -165,6 +165,45 @@ const DB = (() => {
     async signIn(email, password) { const { error } = await client.auth.signInWithPassword({ email, password }); if (error) throw new Error(error.message); },
     async signUp(email, password) { const { error } = await client.auth.signUp({ email, password }); if (error) throw new Error(error.message); },
     async signOut() { if (client) await client.auth.signOut(); },
+    /** Role přihlášeného uživatele z tabulky user_roles (supabase/roles.sql): 'admin' | 'office' | 'sklad'.
+     *  Bez společné databáze = 'admin' (zařízení samo pro sebe). null = role v databázi ještě nejsou zapnuté. */
+    async role() {
+      if (!client) return 'admin';
+      const s = await this.session(); if (!s) return 'sklad';
+      const cacheKey = 'role:' + s.user.id;
+      const r = await client.from('user_roles').select('role').eq('user_id', s.user.id).maybeSingle();
+      if (r.error) {
+        if (/user_roles|does not exist|schema cache|404/i.test(r.error.message || '') || r.status === 404) return null;
+        try { const c = localStorage.getItem(cacheKey); if (c) return c; } catch (_) {}
+        return 'sklad'; // bez spojení a bez uložené role: nejmenší oprávnění
+      }
+      const role = r.data && r.data.role ? r.data.role : 'sklad';
+      try { localStorage.setItem(cacheKey, role); } catch (_) {}
+      return role;
+    },
+    /** Správa rolí (jen Admin; databáze to hlídá sama). */
+    async listUsers() {
+      const r = await client.from('user_roles').select('user_id,email,role').order('email');
+      if (r.error) throw new Error(r.error.message); return r.data;
+    },
+    /** Admin založí nový účet (e-mail + heslo) a hned mu přidělí roli. Přihlášení Admina se nemění.
+     *  V Supabase musí být povolené Authentication → Sign In / Providers → Email (Allow new users to sign up) a vypnuté Confirm email. */
+    async createUser(email, password, role) {
+      const cfg = config();
+      const tmp = window.supabase.createClient(cfg.url, cfg.key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'imco-new-user' } });
+      const { data, error } = await tmp.auth.signUp({ email, password });
+      if (error) throw new Error(error.message);
+      const u = data && data.user;
+      if (!u || (Array.isArray(u.identities) && u.identities.length === 0)) throw new Error('Účet s tímto e-mailem už existuje.');
+      try { await tmp.auth.signOut(); } catch (_) {}
+      await this.setUserRole(u.id, role);
+      return u.id;
+    },
+    async setUserRole(userId, role) {
+      const r = await client.from('user_roles').update({ role }).eq('user_id', userId).select('user_id');
+      if (r.error) throw new Error(r.error.message);
+      if (!r.data || !r.data.length) throw new Error('Databáze změnu nepovolila (jen Admin může měnit role).');
+    },
     /** Zavolá Edge Function (např. AI rozpoznání objednávky). */
     async callFunction(name, body) {
       if (!client) throw new Error('Supabase není nastaveno');
