@@ -41,3 +41,4 @@ exception when duplicate_object then null; end $$;
 do $$ begin
   alter publication supabase_realtime add table public.orders;
 exception when duplicate_object then null; end $$;
+-- Role (Sklad / Kancelář / Admin): po tomto souboru spusť i roles.sql.

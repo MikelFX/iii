@@ -24,7 +24,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.14.0';
+  const APP_VERSION = '0.15.0';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -93,7 +93,24 @@
   }
 
   // ---------- Data ----------
-  const state = { products: [], movements: [], orders: [], inbound: [], settings: {}, user: null, wh: 'CZ' };
+  const state = { products: [], movements: [], orders: [], inbound: [], settings: {}, user: null, wh: 'CZ', role: 'admin', rolesOff: false };
+
+  // ---------- Role a oprávnění ----------
+  // Sklad: příjem, výdej, vychystávání, inventura, škody, přesun – bez cen, bez zakládání produktů/EAN a objednávek.
+  // Kancelář: navíc objednávky, avíza palet, produkty a ceny, fakturace, export. Admin (jen jeden účet): vše + uživatelé a záloha/obnova.
+  const ROLES = { admin: 'Admin', office: 'Kancelář', sklad: 'Sklad' };
+  const PERMS = {
+    prices: ['admin', 'office'],    // vidět ceny, hodnotu zásob a škod, faktury
+    products: ['admin', 'office'],  // zakládat a upravovat produkty, EAN a kódy kartonů, CSV import
+    orders: ['admin', 'office'],    // nová objednávka, úprava, zrušení, kopie
+    inbound: ['admin', 'office'],   // avíza palet pro slepý příjem (sklad je počítá bez očekávaných počtů)
+    invoice: ['admin', 'office'],   // nastavení fakturace a tisk faktury
+    shared: ['admin', 'office'],    // společná nastavení aplikace, export dat
+    admin: ['admin']                // uživatelé a role, obnova zálohy, mazání dat, databáze
+  };
+  const can = (perm) => (PERMS[perm] || []).includes(state.role);
+  /** Stránky, kam role nesmí. */
+  const ROUTE_PERM = { '/palety': 'inbound', '/paleta': 'inbound', '/faktura': 'invoice' };
 
   // ---------- Sklady (CZ / SK): každý má vlastní stavy, šarže, doklady i inventuru ----------
   const WAREHOUSES = [{ id: 'CZ', name: 'Sklad CZ', flag: '🇨🇿', currency: 'CZK' }, { id: 'SK', name: 'Sklad SK', flag: '🇸🇰', currency: 'EUR' }];
@@ -744,6 +761,13 @@
     const g = gs1Of(code);
     if (g && !g.gtin) { toast('Tento kód neobsahuje kód zboží (GTIN) – naskenuj jiný kód na etiketě.', 3500); return null; }
     const key = g ? g.gtin : code; // z etikety kartonu se uloží jen GTIN (bez data a šarže)
+    if (!can('products')) {
+      await dialog(`<div class="modal-head"><strong>Neznámý kód</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+        <p style="margin-top:0">Kód <span class="mono">${esc(key)}</span> v databázi není.</p>
+        <p>Nový produkt nebo kód kartonu (EAN) zadává kancelář. Kód si poznač nebo vyfoť etiketu a předej ji do kanceláře.</p>
+        <div class="row" style="justify-content:flex-end"><button type="button" class="btn" data-close>Rozumím</button></div>`);
+      return null;
+    }
     const r = await dialog(`
       <div class="modal-head"><strong>Neznámý kód</strong><button class="iconbtn" data-close><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
       <p style="margin-top:0">${g ? `Etiketa kartonu/palety s kódem zboží <span class="mono">${esc(key)}</span>${gs1Info(g) ? ` <span class="muted small">(${esc(gs1Info(g))})</span>` : ''}` : `Kód <span class="mono">${esc(code)}</span>`} v databázi není. Co to je?</p>
@@ -873,6 +897,7 @@
   let lastPath = null;
   async function render() {
     const { path, params } = currentRoute();
+    if (ROUTE_PERM[path] && !can(ROUTE_PERM[path])) { location.replace(path === '/faktura' && params.get('id') ? `#/objednavka?id=${params.get('id')}` : path.startsWith('/palet') ? '#/prijem' : '#/'); return; }
     const fn = routes[path] || routes['/'];
     if (path !== lastPath) { lastPath = path; window.scrollTo(0, 0); } // nová obrazovka začíná nahoře
     document.body.classList.toggle('print-label', path === '/stitek' || path === '/faktura' || path === '/dodaci-list');
@@ -904,7 +929,7 @@
     const wh = state.wh;
     const low = state.products.filter(p => p.minStock != null && stockOf(p, wh) <= p.minStock);
     const zero = state.products.filter(p => stockOf(p, wh) <= 0);
-    const totalValue = state.products.reduce((s, p) => s + (priceOf(p, wh) || 0) * stockOf(p, wh), 0);
+    const totalValue = can('prices') ? state.products.reduce((s, p) => s + (priceOf(p, wh) || 0) * stockOf(p, wh), 0) : 0;
     const recent = state.movements.filter(m => m.wh === wh || m.whTo === wh).slice(0, 8);
     const openOrders = state.orders.filter(o => o.status === 'new' || o.status === 'preparing');
     const inboundWait = (state.inbound || []).filter(x => x.status === 'open' || x.status === 'counting').length;
@@ -912,9 +937,9 @@
     el.innerHTML = `
       <div class="row between dash-head"><div><div class="muted">Pracuješ ve skladu</div><h2>${whInfo(wh).flag} ${esc(whName(wh))}</h2></div><button class="btn secondary" id="dashWh">${I('swap')} Přepnout sklad</button></div>
       <div class="tiles">
-        ${tile('#/objednavky', 'orders', 'Objednávky', openOrders.length ? 'čeká na vyřízení' : 'zadat a vychystat', openOrders.length)}
+        ${tile('#/objednavky', 'orders', 'Objednávky', openOrders.length ? 'čeká na vyřízení' : can('orders') ? 'zadat a vychystat' : 'vychystat', openOrders.length)}
         ${tile('#/prijem', 'in', 'Příjem', 'zboží přijelo na sklad')}
-        ${inboundWait ? tile('#/palety', 'package', 'Palety k přepočítání', 'slepý příjem palet', inboundWait) : ''}
+        ${inboundWait ? tile(can('inbound') ? '#/palety' : '#/prijem', 'package', 'Palety k přepočítání', 'slepý příjem palet', inboundWait) : ''}
         ${tile('#/vydej', 'out', 'Výdej', 'zboží odchází bez objednávky')}
         ${tile('#/produkty', 'tag', 'Produkty', 'seznam zboží a stavy')}
         ${tile('#/inventura', 'list', 'Inventura', 'přepočítat sklad')}
@@ -967,14 +992,14 @@
           return `<tr class="clickable" data-pid="${p.id}"><td><div><strong>${esc(p.name)}</strong></div><div class="muted mono small">${esc(p.code)}</div></td>
             <td class="small">${esc(p.category || '—')}</td><td class="small">${esc(p.location || '—')}</td><td class="num stock-cell">${WAREHOUSES.map(cell).join('<br>')}</td></tr>`;
         }).join('')}</table></div>`
-        : `<div class="empty"><div class="big"><svg class="ic" aria-hidden="true"><use href="#i-package"/></svg></div>${state.products.length ? 'Nic nenalezeno.' : 'Zatím žádné produkty. Přidej první kliknutím na „<svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Nový produkt“ nebo naskenuj kód.'}</div>`;
+        : `<div class="empty"><div class="big"><svg class="ic" aria-hidden="true"><use href="#i-package"/></svg></div>${state.products.length ? 'Nic nenalezeno.' : can('products') ? 'Zatím žádné produkty. Přidej první kliknutím na „<svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Nový produkt“ nebo naskenuj kód.' : 'Zatím žádné produkty. Produkty zakládá kancelář.'}</div>`;
       $$('[data-pid]', el).forEach(tr => tr.onclick = () => location.hash = `#/produkt?id=${tr.dataset.pid}`);
     };
     el.innerHTML = `
       <div class="searchbar">
         <input id="prodQ" placeholder="Hledat název, kód, umístění…" value="${esc(prodFilter.q)}">
         <button class="btn secondary" id="prodScan" title="Najít skenem"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></button>
-        <button class="btn" id="prodAdd"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+        ${can('products') ? '<button class="btn" id="prodAdd" title="Nový produkt"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>' : ''}
       </div>
       ${cats.length ? `<div class="chips"><span class="chip ${!prodFilter.cat ? 'active' : ''}" data-cat="">Vše</span>${cats.map(c => `<span class="chip ${prodFilter.cat === c ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</span>`).join('')}</div>` : ''}
       <div id="prodList"></div>
@@ -982,7 +1007,7 @@
     draw();
     $('#prodQ').oninput = (e) => { prodFilter.q = e.target.value; draw(); };
     $$('.chip', el).forEach(c => c.onclick = () => { prodFilter.cat = c.dataset.cat; render(); });
-    $('#prodAdd').onclick = async () => { if (await productForm()) render(); };
+    const pa = $('#prodAdd'); if (pa) pa.onclick = async () => { if (await productForm()) render(); };
     $('#prodScan').onclick = () => scanner.open('Najít produkt', async (code) => {
       const p = (lookupCode(code) || {}).p;
       if (p) { scanner.feedback(`${p.name}`, true); await scanner.close(); location.hash = `#/produkt?id=${p.id}`; }
@@ -1007,14 +1032,14 @@
           <div><label>Umístění</label>${esc(p.location || '—')}</div>
           <div><label>Minimální zásoba</label>${p.minStock != null ? fmtQty(p.minStock) + ' ' + esc(p.unit) : '—'}</div>
           <div><label>Dodavatel</label>${esc(p.supplier || '—')}</div>
-          <div><label>Cena bez DPH</label>${[p.price != null ? fmtQty(p.price) + ' Kč' : '', p.priceEur != null ? fmtQty(p.priceEur) + ' €' : ''].filter(Boolean).join(' · ') || '—'}${p.vat != null ? ` · DPH ${fmtQty(p.vat)} %` : ''}</div>
+          ${can('prices') ? `<div><label>Cena bez DPH</label>${[p.price != null ? fmtQty(p.price) + ' Kč' : '', p.priceEur != null ? fmtQty(p.priceEur) + ' €' : ''].filter(Boolean).join(' · ') || '—'}${p.vat != null ? ` · DPH ${fmtQty(p.vat)} %` : ''}</div>` : ''}
           <div><label>Hmotnost 1 ks</label>${p.weight != null ? fmtQty(p.weight) + ' kg' : '—'}</div>
           <div><label>Trvanlivost</label>${p.shelfLifeDays != null ? p.shelfLifeDays + ' dní od výroby' : '—'}</div>
           <div><label>Balení / další kódy</label>${(p.packs || []).length ? (p.packs || []).map(k => `<div><span class="mono">${esc(k.code)}</span> = ${fmtQty(k.qty)} ${esc(p.unit)}</div>`).join('') : '—'}</div>
           <div><label>Poznámka</label>${esc(p.note || '—')}</div>
         </div>
         <div class="row" style="margin-top:14px">
-          <button class="btn secondary" id="pEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button>
+          ${can('products') ? '<button class="btn secondary" id="pEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button>' : ''}
           <button class="btn secondary" id="pAdjust"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg> Opravit stav ${state.wh}</button>
           <a class="btn secondary" href="#/presun?pid=${p.id}"><svg class="ic" aria-hidden="true"><use href="#i-swap"/></svg> Přesun</a>
           <a class="btn secondary" href="#/skody?pid=${p.id}"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> Škoda</a>
@@ -1031,7 +1056,7 @@
           ${hist.map(m => { const it = m.items.find(i => i.productId === p.id); return `<tr class="clickable" data-mid="${m.id}"><td class="small">${fmtDate(m.ts)}</td><td class="mono small">${esc(m.docNo)}</td><td><span class="badge ${TYPE_BADGE[m.type]}">${TYPE_LABEL[m.type]}</span></td><td>${whBadge(m.wh)}${m.whTo ? ' → ' + whBadge(m.whTo) : ''}</td><td class="num ${it.diff >= 0 ? 'diff-pos' : 'diff-neg'}">${it.diff >= 0 ? '+' : ''}${fmtQty(it.diff)}</td><td class="num">${fmtQty(it.after)}</td></tr>`; }).join('')}
         </table></div>` : '<div class="empty">Žádné pohyby.</div>'}
       </div>`;
-    $('#pEdit').onclick = async () => { await productForm(p); render(); };
+    const pe = $('#pEdit'); if (pe) pe.onclick = async () => { await productForm(p); render(); };
     $('#pAdjust').onclick = async () => {
       const q = await qtyDialog(p, { title: `Opravit stav – ${whName(state.wh)}`, defaultQty: s, extraHtml: `<p class="muted small">Zadej skutečný stav ve skladu ${esc(whName(state.wh))}. Rozdíl se zapíše jako korekce do historie.</p>` });
       if (q === null) return;
@@ -1285,7 +1310,7 @@
   };
   const PERIODS = [['month', 'Tento měsíc'], ['prev', 'Minulý měsíc'], ['year', 'Letos'], ['all', 'Vše']];
   /** Hodnota škody bez DPH podle ceny z karty produktu (v měně skladu); null když produkt nemá cenu. */
-  const damageValue = (m, i) => { const pr = priceOf(productById(i.productId), m.wh); return pr == null ? null : round2(pr * Math.abs(i.diff)); };
+  const damageValue = (m, i) => { if (!can('prices')) return null; const pr = priceOf(productById(i.productId), m.wh); return pr == null ? null : round2(pr * Math.abs(i.diff)); };
 
   routes['/skody'] = async (el, params) => {
     setTitle('Škody');
@@ -1310,7 +1335,7 @@
       <div class="chips">${[['all', 'Všechny důvody'], ...DAMAGE_REASONS.map(r => [r.id, r.label])].map(([k, l]) => `<span class="chip ${dmgFilter.reason === k ? 'active' : ''}" data-rsn="${k}">${esc(l)}</span>`).join('')}</div>
       <div class="stats">
         <div class="stat ${rows.length ? 'danger' : ''}"><div class="num">${rows.length}</div><div class="lbl">záznamů škod</div></div>
-        ${byWh.map(x => `<div class="stat"><div class="num">${fmtMoney(x.value, x.w.id)}</div><div class="lbl">${x.w.flag} hodnota škod bez DPH${x.noPrice ? ` · ${x.noPrice}× bez ceny` : ''}</div></div>`).join('')}
+        ${(can('prices') ? byWh : []).map(x => `<div class="stat"><div class="num">${fmtMoney(x.value, x.w.id)}</div><div class="lbl">${x.w.flag} hodnota škod bez DPH${x.noPrice ? ` · ${x.noPrice}× bez ceny` : ''}</div></div>`).join('')}
         ${byReason.map(x => `<div class="stat"><div class="num">${x.n}</div><div class="lbl">${x.r.icon} ${esc(x.r.label)}</div></div>`).join('')}
       </div>
       ${rows.length ? `<div class="list">${rows.map(({ m, i }) => { const v = damageValue(m, i); return `
@@ -1355,8 +1380,8 @@
     $$('[data-dwh]', el).forEach(c => c.onclick = () => { dmgFilter.wh = c.dataset.dwh; render(); });
     $$('[data-rsn]', el).forEach(c => c.onclick = () => { dmgFilter.reason = c.dataset.rsn; render(); });
     $$('[data-mid]', el).forEach(d => d.onclick = () => showMovement(d.dataset.mid));
-    $('#dmgCsv').onclick = () => downloadText(`skody-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([['Doklad', 'Datum', 'Sklad', 'Kód', 'Produkt', 'Množství', 'Jednotka', 'Kartonů', 'Důvod', 'Trvanlivost šarže', 'LOT', 'Poznámka', 'Při příjmu', 'Dodavatel', 'Hodnota bez DPH', 'Měna', 'Zapsal'],
-      ...rows.map(({ m, i }) => [m.docNo, fmtDate(m.ts), m.wh, i.code, i.name, Math.abs(i.diff), i.unit || '', i.packs || '', reasonInfo(i.reason).label, [...new Set((i.batches || []).filter(b => b.useBy).map(b => fmtDay(b.useBy)))].join(', '), i.lotNo || '', i.note || '', m.receiptDocNo || '', m.partner || '', damageValue(m, i) ?? '', curOf(m.wh), m.by || ''])]), 'text/csv');
+    $('#dmgCsv').onclick = () => downloadText(`skody-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([['Doklad', 'Datum', 'Sklad', 'Kód', 'Produkt', 'Množství', 'Jednotka', 'Kartonů', 'Důvod', 'Trvanlivost šarže', 'LOT', 'Poznámka', 'Při příjmu', 'Dodavatel', ...(can('prices') ? ['Hodnota bez DPH', 'Měna'] : []), 'Zapsal'],
+      ...rows.map(({ m, i }) => [m.docNo, fmtDate(m.ts), m.wh, i.code, i.name, Math.abs(i.diff), i.unit || '', i.packs || '', reasonInfo(i.reason).label, [...new Set((i.batches || []).filter(b => b.useBy).map(b => fmtDay(b.useBy)))].join(', '), i.lotNo || '', i.note || '', m.receiptDocNo || '', m.partner || '', ...(can('prices') ? [damageValue(m, i) ?? '', curOf(m.wh)] : []), m.by || ''])]), 'text/csv');
 
     // Z karty produktu: „⚠️ Škoda“ rovnou otevře okno.
     const pid = params && params.get('pid'); const pre = pid && productById(pid);
@@ -1646,7 +1671,7 @@
     el.innerHTML = `
       <div class="row between" style="margin-bottom:12px">
         <div class="chips" style="margin:0">${[['open', 'K vyřízení'], ['ready', 'Připravené'], ['done', 'Vydané'], ['all', 'Vše']].map(([k, l]) => `<span class="chip ${orderFilter === k ? 'active' : ''}" data-f="${k}">${l}</span>`).join('')}</div>
-        <button class="btn" id="ordNew"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Nová objednávka</button>
+        ${can('orders') ? '<button class="btn" id="ordNew"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Nová objednávka</button>' : ''}
       </div>
       ${DB.mode !== 'remote' ? '<p class="muted small">Toto zařízení pracuje bez společné databáze – objednávky jsou jen v něm a z kanceláře sem nepřijdou. <a href="#/nastaveni">Připojit v Nastavení</a>.</p>' : ''}
       ${list.length ? `<div class="list">${list.map(o => `<div class="item clickable" data-oid="${o.id}">
@@ -1655,7 +1680,7 @@
         <span class="badge status-${o.status}">${ORDER_STATUS[o.status]}</span></div>`).join('')}</div>`
         : '<div class="empty"><div class="big"><svg class="ic" aria-hidden="true"><use href="#i-orders"/></svg></div>Žádné objednávky.</div>'}`;
     $$('.chip', el).forEach(c => c.onclick = () => { orderFilter = c.dataset.f; render(); });
-    $('#ordNew').onclick = async () => { const o = await orderForm(); if (o) location.hash = `#/objednavka?id=${o.id}`; };
+    const on = $('#ordNew'); if (on) on.onclick = async () => { const o = await orderForm(); if (o) location.hash = `#/objednavka?id=${o.id}`; };
     $$('[data-oid]', el).forEach(d => d.onclick = () => location.hash = `#/objednavka?id=${d.dataset.oid}`);
   };
 
@@ -1821,8 +1846,8 @@
         ${o.status === 'ready' ? `<div class="slot-line"><span class="slot-badge"><svg class="ic" aria-hidden="true"><use href="#i-pin"/></svg> ${o.slot ? esc(o.slot) : '—'}</span><span class="grow muted small">${o.slot ? `Paleta stojí na místě <strong>${esc(o.slot)}</strong> (${o.slot[0] === 'P' ? 'přední část' : 'zadní část'} skladu) a čeká na vydání.` : 'Všechna místa jsou obsazená – paleta nemá přidělené místo.'}</span><button class="btn sm secondary" id="ordSlot">Změnit místo</button><a class="btn sm secondary" href="#/sklad3d?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-warehouse"/></svg> Ukázat ve 3D</a></div>` : ''}
       </div>
       ${editable && o.wh !== state.wh ? `<div class="card" style="border-color:var(--primary)">Objednávka je ze skladu <strong>${whInfo(o.wh).flag} ${esc(whName(o.wh))}</strong>. Vydané zboží se odepíše z tohoto skladu, i když máš v zařízení vybraný ${esc(whName(state.wh))}.</div>` : ''}
-      ${o.status === 'ready' || o.status === 'done' ? `<div class="card label-card"><div class="row between"><h2><svg class="ic" aria-hidden="true"><use href="#i-tag"/></svg> Štítek, dodací list a faktura</h2><div class="row"><a class="btn" href="#/stitek?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Štítek na paletu</a><a class="btn secondary" href="#/dodaci-list?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-file"/></svg> Dodací list</a><a class="btn secondary" href="#/faktura?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-orders"/></svg> Faktura</a></div></div><svg id="ordBarcode"></svg><p class="muted small" style="margin:6px 0 0">Naskenováním štítku (<svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> nahoře) se objednávka otevře v mobilu. Dodací list a fakturu vytiskneš z počítače.</p></div>` : ''}
-      ${unmatched.length && editable ? `<div class="card" style="border-color:var(--danger)"><strong><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> ${unmatched.length} položek není přiřazeno k produktu</strong><div class="muted small">Přiřaď je přes Upravit → <svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>, jinak je nejde vydat.</div></div>` : ''}
+      ${o.status === 'ready' || o.status === 'done' ? `<div class="card label-card"><div class="row between"><h2><svg class="ic" aria-hidden="true"><use href="#i-tag"/></svg> Štítek, dodací list${can('invoice') ? ' a faktura' : ''}</h2><div class="row"><a class="btn" href="#/stitek?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Štítek na paletu</a><a class="btn secondary" href="#/dodaci-list?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-file"/></svg> Dodací list</a>${can('invoice') ? `<a class="btn secondary" href="#/faktura?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-orders"/></svg> Faktura</a>` : ''}</div></div><svg id="ordBarcode"></svg><p class="muted small" style="margin:6px 0 0">Naskenováním štítku (<svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> nahoře) se objednávka otevře v mobilu. ${can('invoice') ? 'Dodací list a fakturu vytiskneš z počítače.' : 'Dodací list vytiskneš z počítače.'}</p></div>` : ''}
+      ${unmatched.length && editable ? `<div class="card" style="border-color:var(--danger)"><strong><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> ${unmatched.length} položek není přiřazeno k produktu</strong><div class="muted small">${can('orders') ? 'Přiřaď je přes Upravit → <svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>, jinak je nejde vydat.' : 'Nejde je vydat. Kancelář je musí přiřadit k produktu.'}</div></div>` : ''}
       ${short.length && editable ? `<div class="card" style="border-color:var(--warn)"><strong><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> Nedostatek na skladě:</strong> ${short.map(i => esc(i.name)).join(', ')}</div>` : ''}
       <div class="pick-head"><div class="row between"><h2>Položky</h2><strong id="ordProgress"></strong></div>${editable ? '<div class="pick-bar"><i id="ordBar"></i></div><p class="muted" style="margin:8px 0 0">Ťukni na položku, naskenuj její čárový kód a potvrď množství.</p>' : ''}</div><div><div id="ordItems" class="pick-list"></div>
         ${editable ? '<button class="btn secondary" id="ordScan" style="margin-top:12px"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> Naskenovat cokoli z objednávky</button>' : ''}</div>
@@ -1832,8 +1857,8 @@
       </div>
       <div class="order-more">
         <div class="row">
-          ${editable ? `<button class="btn secondary" id="ordEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button><button class="btn secondary" id="ordCancel">Zrušit obj.</button>` : ''}
-          ${o.status === 'done' || o.status === 'cancelled' ? `<button class="btn secondary" id="ordCopy">Kopírovat jako novou</button>` : ''}
+          ${editable && can('orders') ? `<button class="btn secondary" id="ordEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button><button class="btn secondary" id="ordCancel">Zrušit obj.</button>` : ''}
+          ${(o.status === 'done' || o.status === 'cancelled') && can('orders') ? `<button class="btn secondary" id="ordCopy">Kopírovat jako novou</button>` : ''}
           <span class="grow"></span><a class="btn secondary" href="#/objednavky">← Zpět</a>
         </div>
       </div>`;
@@ -2341,20 +2366,40 @@
     const size = document.documentElement.dataset.size || 'normal';
     const dbCard = `      <div class="card"><h2>Společná databáze (Supabase)</h2>
         <p class="muted small">Propojí kancelář (PC) a sklad (mobily): objednávky a stavy se sdílí živě. ${DB.mode === 'remote' ? `<span class="badge ok">připojeno</span> ${state.user ? 'jako ' + esc(state.user) : ''}` : '<span class="badge neutral">jen toto zařízení</span>'}</p>
-        ${DB.mode === 'remote' ? `<div class="row"><button class="btn secondary" id="sbUpload">Nahrát lokální data do databáze</button><button class="btn secondary" id="sbLogout">Odhlásit</button><button class="btn secondary" id="sbOff">Odpojit</button></div>`
+        ${DB.mode === 'remote' ? `<div class="row">${can('admin') ? '<button class="btn secondary" id="sbUpload">Nahrát lokální data do databáze</button>' : ''}<button class="btn secondary" id="sbLogout">Odhlásit</button>${can('admin') ? '<button class="btn secondary" id="sbOff">Odpojit</button>' : ''}</div>`
           : `<p class="small">Toto zařízení teď pracuje jen samo pro sebe: objednávky z kanceláře se sem nedostanou a stavy se nesdílí. Klepni na Připojit a přihlas se svým účtem.</p>
           <div class="row"><button class="btn" id="sbConnect"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> Připojit ke společné databázi</button></div>`}
-        <details class="field" style="margin-top:10px"><summary class="small">Vlastní projekt Supabase (pokročilé)</summary>
+        ${DB.mode === 'remote' && !can('admin') ? '' : `<details class="field" style="margin-top:10px"><summary class="small">Vlastní projekt Supabase (pokročilé)</summary>
           <p class="muted small" style="margin-top:8px">Návod je v souboru <span class="mono">supabase/NAVOD.md</span>.</p>
           <div class="grid2">
             <div class="field"><label>Project URL</label><input id="sbUrl" value="${esc(cfg.url || '')}" placeholder="https://xxxx.supabase.co"></div>
             <div class="field"><label>anon public key</label><input id="sbKey" value="${esc(cfg.key || '')}" placeholder="eyJ…"></div>
           </div>
           <div class="row"><button class="btn secondary" id="sbSave">Uložit a připojit</button></div>
-        </details>
+        </details>`}
       </div>`;
+    const roleCard = DB.mode !== 'remote' ? '' : state.rolesOff
+      ? `<div class="card" style="border-color:var(--warn)"><h2>${I('alert')} Role nejsou zapnuté</h2><p class="small">V databázi zatím chybí role (Sklad, Kancelář, Admin), takže všechny účty mohou všechno. Zapne je Admin jednorázovým spuštěním souboru <span class="mono">supabase/roles.sql</span> v Supabase (SQL Editor).</p></div>`
+      : `<div class="card"><h2>${I('user')} Můj účet</h2><p class="small" style="margin:0">Přihlášen(a) jako <strong>${esc(state.email || state.user || '')}</strong> · role <span class="badge neutral">${esc(ROLES[state.role] || state.role)}</span></p>
+        ${state.role === 'sklad' ? '<p class="muted small">Role Sklad: příjem, výdej, vychystávání objednávek, inventura, přesun a škody. Ceny, produkty, kódy EAN, objednávky a fakturaci spravuje kancelář.</p>' : ''}
+        <div class="row" style="margin-top:8px"><button class="btn secondary" id="sbLogout2">Odhlásit</button></div></div>`;
+    const usersCard = DB.mode === 'remote' && !state.rolesOff && can('admin') ? `<div class="card" id="usersCard"><h2>${I('user')} Uživatelé a role</h2>
+        <p class="muted small" style="margin-top:0"><strong>Sklad</strong> – příjem, výdej, vychystávání, inventura, přesun, škody; nevidí ceny, nezakládá produkty, EAN ani objednávky, nemění fakturaci.<br>
+        <strong>Kancelář</strong> – navíc objednávky, avíza palet, produkty, EAN, ceny, fakturace a export dat.<br>
+        <strong>Admin</strong> – úplně vše včetně uživatelů, obnovy zálohy a mazání dat. Účet <strong>bez role</strong> nevidí nic.</p>
+        <div id="usersList" class="muted small">Načítám…</div>
+        <h3 style="margin-top:16px">Nový účet</h3>
+        <form id="userNew" class="grid2" autocomplete="off">
+          <div class="field"><label>E-mail (přihlašovací jméno)</label><input name="email" type="email" required placeholder="tomas@imco.cz" autocomplete="off"></div>
+          <div class="field"><label>Heslo (aspoň 6 znaků)</label><input name="password" type="text" required minlength="6" autocomplete="new-password"></div>
+          <div class="field"><label>Role</label><select name="role"><option value="sklad">Sklad</option><option value="office">Kancelář</option></select></div>
+          <div class="field" style="align-self:end"><button class="btn" type="submit">${I('plus')} Založit účet</button></div>
+        </form>
+        <p class="muted small">E-mail nemusí být skutečný (např. tomas@imco.cz), slouží jen k přihlášení. Heslo předej člověku osobně.</p></div>` : '';
     el.innerHTML = `
       ${DB.mode === 'remote' ? '' : dbCard}
+      ${roleCard}
+      ${usersCard}
       <div class="card"><h2>Sklad tohoto zařízení</h2>
         <p class="muted small">Každý sklad má vlastní stavy, šarže, inventuru i číselnou řadu dokladů. Zboží mezi nimi přesuneš přes <a href="#/presun">Přesun CZ ↔ SK</a>. Objednávka má svůj sklad určený při zadání.</p>
         <div class="field"><label>Sklad, ve kterém toto zařízení pracuje</label><select id="setWh">${WAREHOUSES.map(w => `<option value="${w.id}" ${w.id === state.wh ? 'selected' : ''}>${w.flag} ${esc(w.name)}</option>`).join('')}</select></div>
@@ -2369,9 +2414,9 @@
         <p class="muted">Aplikace si novou verzi stahuje sama při otevření. Tlačítkem ji vynutíš hned.</p>
         <div class="row"><button class="btn secondary" id="updCheck">${I('refresh')} Zkontrolovat aktualizaci</button><span class="muted">verze ${APP_VERSION}</span></div>
       </div>
-      <details class="adv" id="advSet"><summary>${I('settings')}<span><strong>Pokročilé nastavení</strong><small>Fakturační údaje, čtečka, hromadný import, záloha, databáze. Běžně není potřeba měnit.</small></span></summary>
+      <details class="adv" id="advSet"><summary>${I('settings')}<span><strong>Pokročilé nastavení</strong><small>${can('invoice') ? 'Fakturační údaje, čtečka, hromadný import, záloha, databáze.' : 'Čtečka čárových kódů, databáze.'} Běžně není potřeba měnit.</small></span></summary>
       ${DB.mode === 'remote' ? dbCard : ''}
-      <div class="card"><h2>Fakturace</h2>
+      ${can('invoice') ? `<div class="card"><h2>Fakturace</h2>
         <p class="muted small">Ke každé objednávce se po „Ukončeno – připraveno“ vystaví faktura (číslo FA-CZ-… nebo FA-SK-… podle skladu). Tady vyplň údaje dodavatele; ceny bez DPH a sazbu DPH má každý produkt ve své kartě.</p>
         ${WAREHOUSES.map(w => { const c = invoiceCfg(w.id); return `<details ${w.id === state.wh ? 'open' : ''} style="margin-bottom:10px"><summary><strong>${w.flag} ${esc(w.name)}</strong> – faktury v ${esc(c.currency || w.currency)}</summary>
           <div class="grid2" style="margin-top:8px">
@@ -2388,30 +2433,30 @@
             <div class="field"><label>Text na konci faktury</label><input data-inv="${w.id}.footer" value="${esc(c.footer || '')}" placeholder="např. Děkujeme za objednávku."></div>
           </div></details>`; }).join('')}
         <div class="row"><button class="btn" id="invSave">Uložit fakturační údaje</button></div>
-      </div>
+      </div>` : ''}
       <div class="card"><h2>Čtečka čárových kódů</h2>
         <p class="muted small" style="margin-top:0"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> <strong>Kamera</strong> čte EAN i dlouhé kódy GS1-128 z kartonů a palet. Z etikety se načte zboží, trvanlivost (15/17), šarže (10), váha (310x) a počet balení na paletě (37). U kódu na kartonu namiř tak, aby byl celý kód v rámečku; ve tmě zapni <svg class="ic" aria-hidden="true"><use href="#i-torch"/></svg>.<br>
         <svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg> <strong>Externí čtečka</strong> (USB nebo Bluetooth, režim klávesnice) funguje bez nastavení: naskenuj kdekoli v aplikaci a kód jde tam, kam by šel sken z kamery. Doporučené nastavení čtečky: rozložení klávesnice US, za kódem Enter, FNC1 posílat jako GS (Ctrl+]).</p>
-        <div class="field" style="max-width:260px"><label>Výchozí množství při skenu</label><input id="setDefQty" type="number" step="any" min="0" value="${esc(state.settings.defaultQty || 1)}"></div>
+        ${can('shared') ? `<div class="field" style="max-width:260px"><label>Výchozí množství při skenu</label><input id="setDefQty" type="number" step="any" min="0" value="${esc(state.settings.defaultQty || 1)}"></div>` : ''}
         <div class="row"><input id="scanTest" placeholder="Vyzkoušej: naskenuj sem kód čtečkou" autocomplete="off" class="grow"><button class="btn secondary" id="scanTestBtn">Rozbor</button></div>
         <div id="scanTestOut" class="small mono" style="margin-top:8px;white-space:pre-wrap"></div>
       </div>
-      <div class="card"><h2>Produkty – hromadně</h2>
+      ${can('products') ? `<div class="card"><h2>Produkty – hromadně</h2>
         <p class="muted small">CSV se sloupci: <span class="mono">kod;nazev;jednotka;kategorie;minimum;umisteni;dodavatel;cena;cena_eur;dph;stav_cz;stav_sk;baleni</span> (balení = <span class="mono">kód=kusů</span>, více oddělených mezerou) (první řádek hlavička, oddělovač ; nebo ,). Existující kódy se aktualizují, nové se založí; stavy se nastaví jen novým produktům (sloupec <span class="mono">stav</span> = sklad, ve kterém právě pracuješ).</p>
         <div class="row"><button class="btn secondary" id="csvExport"><svg class="ic" aria-hidden="true"><use href="#i-in"/></svg> Export produktů (CSV)</button><button class="btn secondary" id="csvImport"><svg class="ic" aria-hidden="true"><use href="#i-out"/></svg> Import produktů (CSV)</button><button class="btn secondary" id="csvTemplate">Vzor CSV</button></div>
-      </div>
-      <div class="card"><h2>Záloha dat</h2>
+      </div>` : ''}
+      ${can('shared') ? `<div class="card"><h2>Záloha dat</h2>
         <p class="muted small">Data jsou uložená jen v tomto prohlížeči/zařízení. Pravidelně si udělej zálohu, nebo ji použij k přenosu mezi mobilem a počítačem.</p>
-        <div class="row"><button class="btn" id="bkExport"><svg class="ic" aria-hidden="true"><use href="#i-in"/></svg> Stáhnout zálohu (JSON)</button><button class="btn secondary" id="bkImport"><svg class="ic" aria-hidden="true"><use href="#i-out"/></svg> Obnovit ze zálohy</button><button class="btn secondary" id="histCsv"><svg class="ic" aria-hidden="true"><use href="#i-in"/></svg> Historie pohybů (CSV)</button></div>
-      </div>
-      <div class="card"><h2>Nebezpečná zóna</h2>
+        <div class="row"><button class="btn" id="bkExport"><svg class="ic" aria-hidden="true"><use href="#i-in"/></svg> Stáhnout zálohu (JSON)</button>${can('admin') ? '<button class="btn secondary" id="bkImport"><svg class="ic" aria-hidden="true"><use href="#i-out"/></svg> Obnovit ze zálohy</button>' : ''}<button class="btn secondary" id="histCsv"><svg class="ic" aria-hidden="true"><use href="#i-in"/></svg> Historie pohybů (CSV)</button></div>
+      </div>` : ''}
+      ${can('admin') ? `<div class="card"><h2>Nebezpečná zóna</h2>
         <div class="row"><button class="btn danger" id="wipe">Smazat všechna data</button><button class="btn secondary" id="demo">Nahrát ukázková data</button></div>
-      </div>
+      </div>` : ''}
       </details>
       <p class="muted small">IMCO Sklad · ${state.products.length} produktů · ${state.movements.length} dokladů · ${state.orders.length} objednávek · verze ${APP_VERSION}</p>
       <input type="file" id="fileIn" hidden>`;
 
-    $('#sbSave').onclick = async () => {
+    ($('#sbSave') || {}).onclick = async () => {
       const url = $('#sbUrl').value.trim().replace(/\/$/, ''), key = $('#sbKey').value.trim();
       if (!url || !key) return toast('Vyplň URL i klíč');
       DB.setConfig({ url, key }); location.reload();
@@ -2420,6 +2465,32 @@
     const con = $('#sbConnect'); if (con) con.onclick = () => { DB.resetConfig(); location.reload(); };
     const off = $('#sbOff'); if (off) off.onclick = async () => { if (!await confirmDlg('Odpojit', 'Aplikace se vrátí k datům uloženým jen v tomto zařízení.', 'Odpojit')) return; await DB.signOut(); DB.setConfig(null); location.reload(); };
     const lo = $('#sbLogout'); if (lo) lo.onclick = async () => { await DB.signOut(); location.reload(); };
+    const lo2 = $('#sbLogout2'); if (lo2) lo2.onclick = async () => { await DB.signOut(); location.reload(); };
+    if ($('#usersCard')) {
+      const drawUsers = async () => {
+        let users; try { users = await DB.listUsers(); } catch (err) { $('#usersList').innerHTML = `<span style="color:var(--danger)">Seznam účtů nejde načíst: ${esc(err.message)}</span>`; return; }
+        const opt = (u) => ['none', 'sklad', 'office', 'admin'].map(r => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r === 'none' ? 'Bez role (nevidí nic)' : ROLES[r]}</option>`).join('');
+        $('#usersList').innerHTML = `<div class="table-wrap"><table><tr><th>Účet</th><th>Role</th></tr>${users.map(u => `<tr><td>${esc(u.email || u.user_id)}${u.user_id === state.userId ? ' <span class="muted small">(ty)</span>' : ''}</td>
+          <td>${u.user_id === state.userId ? `<span class="badge neutral">${esc(ROLES[u.role] || u.role)}</span>` : `<select data-urole="${esc(u.user_id)}">${opt(u)}</select>`}</td></tr>`).join('')}</table></div>`;
+        $$('[data-urole]', el).forEach(sel => sel.onchange = async () => {
+          if (sel.value === 'admin' && !await confirmDlg('Přidat Admina', 'Admin může úplně vše včetně správy uživatelů a mazání dat. Opravdu?', 'Ano, Admin')) { drawUsers(); return; }
+          try { await DB.setUserRole(sel.dataset.urole, sel.value); toast('Role změněna. Projeví se po dalším otevření aplikace.', 3500); } catch (err) { toast('Nepodařilo se: ' + err.message, 4500); drawUsers(); }
+        });
+      };
+      drawUsers();
+      $('#userNew').onsubmit = async (e) => {
+        e.preventDefault(); const f = e.target; const btn = $('button[type=submit]', f);
+        const email = f.email.value.trim().toLowerCase(), password = f.password.value, role = f.role.value;
+        if (password.length < 6) return toast('Heslo musí mít aspoň 6 znaků');
+        btn.disabled = true;
+        try { await DB.createUser(email, password, role); toast(`Účet ${email} založen (${ROLES[role]})`, 3500); f.reset(); drawUsers(); }
+        catch (err) {
+          const msg = /signup|sign up|not allowed|disabled/i.test(err.message) ? 'V Supabase je vypnuté zakládání účtů (Authentication → Sign In / Providers → Allow new users to sign up).' : err.message;
+          toast('Účet se nepodařilo založit: ' + msg, 6000);
+        }
+        btn.disabled = false;
+      };
+    }
     const up = $('#sbUpload'); if (up) up.onclick = async () => {
       const [products, movements, orders] = await Promise.all([DB.local.getAll('products'), DB.local.getAll('movements'), DB.local.getAll('orders')]);
       if (!products.length && !movements.length) return toast('V tomto zařízení nejsou žádná lokální data');
@@ -2436,7 +2507,7 @@
     $('#scanTestBtn').onclick = () => { const v = $('#scanTest').value; if (v.trim()) showScanTest(v); };
     $('#scanTest').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#scanTestBtn').click(); } };
     $('#updCheck').onclick = async () => { toast('Stahuji nejnovější verzi…'); try { if (swReg) await swReg.update(); } catch (_) {} setTimeout(() => location.reload(), 600); };
-    $('#invSave').onclick = async () => {
+    ($('#invSave') || {}).onclick = async () => {
       const inv = JSON.parse(JSON.stringify(state.settings.invoice || {}));
       $$('[data-inv]', el).forEach(i => { const [w, k] = i.dataset.inv.split('.'); inv[w] = inv[w] || {}; inv[w][k] = i.value.trim(); });
       await setSetting('invoice', inv); toast('Fakturační údaje uloženy'); ibanHints();
@@ -2453,16 +2524,16 @@
     $('#setSize').onchange = (e) => { const v = e.target.value; if (v === 'normal') delete document.documentElement.dataset.size; else document.documentElement.dataset.size = v; try { localStorage.setItem('textSize', v); } catch (_) {} };
     try { const adv = $('#advSet'); adv.open = sessionStorage.getItem('advSet') === '1'; adv.ontoggle = () => sessionStorage.setItem('advSet', adv.open ? '1' : '0'); } catch (_) {}
     $('#setTheme').onchange = (e) => { const v = e.target.value; if (v === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v; try { localStorage.setItem('theme', v); } catch (_) {} };
-    $('#setDefQty').onchange = (e) => setSetting('defaultQty', Number(e.target.value) || 1);
+    ($('#setDefQty') || {}).onchange = (e) => setSetting('defaultQty', Number(e.target.value) || 1);
 
     const pickFile = (accept) => new Promise(res => { const f = $('#fileIn'); f.accept = accept; f.value = ''; f.onchange = () => res(f.files[0] || null); f.click(); });
 
     const CSV_HEAD = ['kod', 'nazev', 'jednotka', 'kategorie', 'minimum', 'umisteni', 'dodavatel', 'cena', 'cena_eur', 'dph', 'stav_cz', 'stav_sk', 'baleni'];
     const packsCsv = (p) => (p.packs || []).map(k => `${k.code}=${k.qty}`).join(' ');
     const parsePacks = (s) => Array.from(String(s || '').matchAll(/([^\s=;,]+)=([\d.,]+)/g)).map(m => ({ code: normCode(m[1]), qty: Number(m[2].replace(',', '.')) || 1 }));
-    $('#csvTemplate').onclick = () => downloadText('produkty-vzor.csv', toCsv([CSV_HEAD, ['8594001234567', 'Sýr Eidam 30% 1 kg', 'ks', 'Mléčné výrobky', '20', 'Chladírna 1', 'Madeta', '129', '5.2', '12', '0', '0', '18594001234567=12 28594001234567=6']]), 'text/csv');
-    $('#csvExport').onclick = () => downloadText(`produkty-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([CSV_HEAD, ...state.products.map(p => [p.code, p.name, p.unit, p.category || '', p.minStock ?? '', p.location || '', p.supplier || '', p.price ?? '', p.priceEur ?? '', p.vat ?? '', stockOf(p, 'CZ'), stockOf(p, 'SK'), packsCsv(p)])]), 'text/csv');
-    $('#csvImport').onclick = async () => {
+    ($('#csvTemplate') || {}).onclick = () => downloadText('produkty-vzor.csv', toCsv([CSV_HEAD, ['8594001234567', 'Sýr Eidam 30% 1 kg', 'ks', 'Mléčné výrobky', '20', 'Chladírna 1', 'Madeta', '129', '5.2', '12', '0', '0', '18594001234567=12 28594001234567=6']]), 'text/csv');
+    ($('#csvExport') || {}).onclick = () => downloadText(`produkty-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([CSV_HEAD, ...state.products.map(p => [p.code, p.name, p.unit, p.category || '', p.minStock ?? '', p.location || '', p.supplier || '', p.price ?? '', p.priceEur ?? '', p.vat ?? '', stockOf(p, 'CZ'), stockOf(p, 'SK'), packsCsv(p)])]), 'text/csv');
+    ($('#csvImport') || {}).onclick = async () => {
       const f = await pickFile('.csv,text/csv'); if (!f) return;
       const rows = parseCsv(await f.text()); if (rows.length < 2) return toast('CSV je prázdné');
       const head = rows[0].map(h => h.trim().toLowerCase());
@@ -2491,8 +2562,8 @@
       }
       await loadAll(); toast(`Import hotov: ${created} nových, ${updated} upraveno`, 4000); render();
     };
-    $('#bkExport').onclick = async () => downloadText(`imco-sklad-zaloha-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await DB.exportAll(), null, 1), 'application/json');
-    $('#bkImport').onclick = async () => {
+    ($('#bkExport') || {}).onclick = async () => downloadText(`imco-sklad-zaloha-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await DB.exportAll(), null, 1), 'application/json');
+    ($('#bkImport') || {}).onclick = async () => {
       const f = await pickFile('.json,application/json'); if (!f) return;
       let data; try { data = JSON.parse(await f.text()); } catch (_) { return toast('Soubor není platný JSON'); }
       if (!data || !Array.isArray(data.products)) return toast('To není záloha IMCO Sklad');
@@ -2504,12 +2575,12 @@
       if (!r) return;
       await DB.importAll(data, { replace: r === 'replace' }); await loadAll(); toast('Záloha obnovena'); render();
     };
-    $('#histCsv').onclick = () => downloadText(`pohyby-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([['Doklad', 'Datum', 'Typ', 'Sklad', 'Do skladu', 'Partner', 'Poznámka', 'Kód', 'Produkt', 'Jednotka', 'Před', 'Změna', 'Po'], ...state.movements.flatMap(m => m.items.map(i => [m.docNo, fmtDate(m.ts), TYPE_LABEL[m.type], m.wh || '', m.whTo || '', m.partner || '', m.note || '', i.code, i.name, i.unit || '', i.before, i.diff, i.after]))]), 'text/csv');
-    $('#wipe').onclick = async () => {
+    ($('#histCsv') || {}).onclick = () => downloadText(`pohyby-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([['Doklad', 'Datum', 'Typ', 'Sklad', 'Do skladu', 'Partner', 'Poznámka', 'Kód', 'Produkt', 'Jednotka', 'Před', 'Změna', 'Po'], ...state.movements.flatMap(m => m.items.map(i => [m.docNo, fmtDate(m.ts), TYPE_LABEL[m.type], m.wh || '', m.whTo || '', m.partner || '', m.note || '', i.code, i.name, i.unit || '', i.before, i.diff, i.after]))]), 'text/csv');
+    ($('#wipe') || {}).onclick = async () => {
       if (!await confirmDlg('Smazat všechna data', 'Smažou se všechny produkty, doklady i rozpracované doklady. Nelze vrátit zpět – udělej si nejdřív zálohu.', 'Smazat vše', true)) return;
       await Promise.all(['products', 'movements', 'orders', 'drafts', 'settings'].map(s => DB.clear(s))); await loadAll(); toast('Data smazána'); render();
     };
-    $('#demo').onclick = async () => {
+    ($('#demo') || {}).onclick = async () => {
       const demo = [
         ['8594001234567', 'Sýr Eidam 30% 1 kg', 'ks', 'Mléčné výrobky', 20, 'Chladírna 1', 'Madeta', 129],
         ['8594007654321', 'Máslo 250 g', 'ks', 'Mléčné výrobky', 30, 'Chladírna 1', 'Madeta', 49],
@@ -2948,7 +3019,16 @@
       let s = await DB.session();
       if (!s) { await loginScreen(); s = await DB.session(); }
       state.user = s && s.user ? (s.user.email || '').split('@')[0] : null;
-      $('#navUser').textContent = state.user ? `${state.user}` : '';
+      state.email = s && s.user ? s.user.email : null; state.userId = s && s.user ? s.user.id : null;
+      const role = await DB.role().catch(() => 'sklad');
+      if (role === null) { state.role = 'admin'; state.rolesOff = true; } else state.role = role;
+      $('#navUser').textContent = state.user ? `${state.user}${state.rolesOff ? '' : ' · ' + (ROLES[state.role] || 'bez role')}` : '';
+      if (!ROLES[state.role]) {
+        // Účet bez role (nový, Admin mu ji ještě nepřidělil) nevidí žádná data.
+        $('#view').innerHTML = `<div class="card login"><h2>Účet čeká na schválení</h2><p>Účet <strong>${esc(state.email || '')}</strong> zatím nemá přidělenou roli, a proto nevidí žádná data.</p><p class="muted small">Požádej Admina, ať ti v Nastavení → Uživatelé a role nastaví roli Sklad nebo Kancelář. Pak aplikaci otevři znovu.</p><button class="btn secondary" id="noRoleOut">Odhlásit</button></div>`;
+        setTitle('IMCO Sklad'); $('#noRoleOut').onclick = async () => { await DB.signOut(); location.reload(); };
+        return;
+      }
       // Živé změny z ostatních zařízení: nová objednávka z kanceláře se objeví v mobilu hned.
       let timer;
       DB.subscribe((store, row) => {
@@ -2961,6 +3041,7 @@
         clearTimeout(timer); timer = setTimeout(async () => { await loadAll(); if ($('#dlg').classList.contains('hidden') && $('#scanModal').classList.contains('hidden')) render(); }, 300);
       });
     }
+    $$('[data-perm]').forEach(a => a.classList.toggle('hidden', !can(a.dataset.perm)));
     try { await loadAll(); } catch (err) { $('#view').innerHTML = `<div class="card"><h2>Nelze načíst data</h2><p>${esc(err.message)}</p><p class="muted small">Zkontroluj, že je v Supabase spuštěné <span class="mono">schema.sql</span>, nebo v Nastavení databázi odpoj.</p><a class="btn" href="#/nastaveni">Nastavení</a></div>`; }
     await render();
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
