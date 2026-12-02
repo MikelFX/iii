@@ -1910,6 +1910,40 @@
     return '<div class="muted small">Zásilka má tolik položek, že se seznam nevejde do jednoho QR kódu. Rozděl ji na dvě krabice (dvoje vzorky).</div>';
   }
 
+  /** Čárové kódy jednotlivých položek pro běžné ruční (1D laserové) čtečky: GS1-128 s (01) GTIN, (17) trvanlivost,
+   *  (3103) čistá hmotnost v kg nebo (30) počet kusů a (10) LOT. Kód bez platného EAN → obyčejný CODE128 s kódem produktu.
+   *  Víc šarží v jedné položce = jeden kód na šarži. */
+  function sampleItemCodes(o) {
+    const FNC1 = String.fromCharCode(207); // oddělovač GS1 v JsBarcode (za proměnnou délkou)
+    const out = [];
+    for (const l of deliveryLines(o)) {
+      const code = String(l.code || '');
+      const gtin = /^\d{8}$|^\d{12,14}$/.test(code) ? code.padStart(14, '0') : null;
+      const parts = l.lots.length > 1 ? l.lots : [{ ...(l.lots[0] || {}), qty: l.qty }];
+      for (const x of parts) {
+        const qty = Number(x.qty ?? l.qty) || 0;
+        if (!gtin) { out.push({ name: l.name, data: code, hri: code, gs1: false }); continue; }
+        let data = '01' + gtin, hri = `(01)${gtin}`;
+        if (x.useBy && /^\d{4}-\d{2}-\d{2}$/.test(x.useBy)) { const d = x.useBy.slice(2).replace(/-/g, ''); data += '17' + d; hri += `(17)${d}`; }
+        const kg = l.unit === 'kg' ? qty : l.unit === 'g' ? qty / 1000 : null;
+        let varField = false;
+        if (kg != null && kg > 0 && kg < 1000) { const v = String(Math.round(kg * 1000)).padStart(6, '0'); data += '3103' + v; hri += `(3103)${v}`; }
+        else if (kg == null && Number.isInteger(qty) && qty > 0 && qty < 1e8) { data += '30' + qty; hri += `(30)${qty}`; varField = true; }
+        const lot = String(x.lotNo || '').replace(/[^\x21-\x7E]/g, '').slice(0, 20);
+        if (lot) { data += (varField ? FNC1 : '') + '10' + lot; hri += `(10)${lot}`; }
+        out.push({ name: l.name, data, hri, gs1: true, qty, unit: l.unit, useBy: x.useBy || null, lotNo: x.lotNo || null });
+      }
+    }
+    return out;
+  }
+  function drawItemCode(svg, c) {
+    const opt = { height: 40, fontSize: 11, margin: 4, width: 1.3, background: '#ffffff', lineColor: '#000000', text: c.hri, textMargin: 1 };
+    try { JsBarcode(svg, c.data, { ...opt, format: 'CODE128', ean128: !!c.gs1 }); return true; }
+    catch (_) { svg.style.display = 'none'; return false; }
+  }
+  const itemCodesHtml = (codes) => codes.map((c, i) => `<div class="item-code"><div class="item-code-name">${esc(c.name)}${c.gs1 ? ` · ${fmtQty(c.qty)} ${esc(c.unit)}${c.useBy ? ' · do ' + fmtDay(c.useBy) : ''}${c.lotNo ? ' · LOT ' + esc(c.lotNo) : ''}` : ''}</div><svg data-icode="${i}"></svg></div>`).join('');
+  const drawItemCodes = (root, codes) => $$('[data-icode]', root).forEach(svg => drawItemCode(svg, codes[Number(svg.dataset.icode)]));
+
   // ---------- Vychystávání objednávky (sken → vydáno → štítek) ----------
   const orderMovementOf = (o) => (o.movementId ? state.movements.find(x => x.id === o.movementId) : null);
 
@@ -2139,31 +2173,23 @@
     setTitle(`Štítek ${o.no}`);
     const issued = o.items.filter(i => i.picked != null);
     if (isSample(o)) {
-      const lines = deliveryLines(o);
+      const codes = sampleItemCodes(o); const many = codes.length > 5;
       el.innerHTML = `
       <div class="label-sheet">
         <div class="label sample-label">
           <div class="label-head"><div class="label-no">${esc(o.no)}</div><div class="label-date"><strong>VZORKY</strong><br>${fmtDate(o.preparedAt || o.ts)}</div></div>
           <div class="label-customer">${esc(o.customer || '')}</div>
           <div class="sample-qr">${sampleQrSvg(o)}</div>
-          <div class="label-meta">Naskenujte QR kód mobilem: zobrazí se seznam obsahu krabice.${invoiceCfg(o.wh).name ? ' Odesílá ' + esc(invoiceCfg(o.wh).name) + '.' : ''}</div>
-          <ul class="label-items">${lines.map(l => `<li>${fmtQty(l.qty)} ${esc(l.unit)} ${esc(l.name)} <span class="mono">${esc(l.code)}</span>${l.lots.length ? ' · ' + l.lots.map(x => [x.useBy ? 'do ' + fmtDay(x.useBy) : '', x.lotNo ? 'LOT ' + esc(x.lotNo) : ''].filter(Boolean).join(' ')).join(', ') : ''}<svg class="ean-bc" data-ean="${esc(l.code)}"></svg></li>`).join('')}</ul>
+          <div class="label-meta">QR kód: celý obsah krabice (mobil nebo 2D čtečka).${invoiceCfg(o.wh).name ? ' Odesílá ' + esc(invoiceCfg(o.wh).name) + '.' : ''}</div>
+          <div id="lblCodes" ${many ? 'style="display:none"' : ''}><div class="label-meta"><strong>Čárové kódy položek</strong> (GS1-128, přečte každá ruční čtečka):</div>${itemCodesHtml(codes)}</div>
+          <div id="lblCodesNote" class="label-meta" ${many ? '' : 'style="display:none"'}>${codes.length} položek: čárové kódy pro ruční čtečky jsou na dodacím listu.</div>
         </div>
-        <label class="row small no-print" style="gap:8px;margin-top:12px"><input type="checkbox" id="lblEans" style="width:auto"> Přidat čárový kód EAN ke každé položce (pro firmy se čtečkou)</label>
+        <label class="row small no-print" style="gap:8px;margin-top:12px"><input type="checkbox" id="lblEans" style="width:auto" ${many ? '' : 'checked'}> Čárové kódy jednotlivých položek i na štítku</label>
         <div class="row no-print" style="margin-top:10px"><button class="btn" id="lblPrint">${I('printer')} Tisknout</button><a class="btn secondary" href="#/dodaci-list?id=${o.id}">${I('file')} Dodací list</a><a class="btn secondary" href="#/objednavka?id=${o.id}">← Zpět na vzorky</a></div>
         <p class="muted small no-print">Štítek nalep na krabici. Velikost 100 × 150 mm, v dialogu tisku vyber tiskárnu štítků nebo „Uložit jako PDF“.</p>
       </div>`;
-      const eans = () => {
-        const on = $('#lblEans', el).checked;
-        $$('.ean-bc', el).forEach(svg => {
-          svg.style.display = on && !svg.dataset.bad ? '' : 'none'; if (!on || svg.dataset.done || svg.dataset.bad) return;
-          const c = svg.dataset.ean; const fmt = /^\d{13}$/.test(c) ? 'EAN13' : /^\d{8}$/.test(c) ? 'EAN8' : 'CODE128';
-          const opt = { height: 34, fontSize: 12, margin: 2, width: 1.4, background: '#ffffff', lineColor: '#000000' };
-          try { JsBarcode(svg, c, { ...opt, format: fmt }); svg.dataset.done = '1'; }
-          catch (_) { try { JsBarcode(svg, c, { ...opt, format: 'CODE128' }); svg.dataset.done = '1'; } catch (__) { svg.dataset.bad = '1'; svg.style.display = 'none'; } }
-        });
-      };
-      $('#lblEans', el).onchange = eans; eans();
+      drawItemCodes(el, codes);
+      $('#lblEans', el).onchange = (e) => { $('#lblCodes', el).style.display = e.target.checked ? '' : 'none'; $('#lblCodesNote', el).style.display = e.target.checked ? 'none' : ''; };
       $('#lblPrint', el).onclick = () => window.print();
       return;
     }
@@ -2489,12 +2515,13 @@
           <div><div class="inv-lbl">Předal (dodavatel)</div><div class="dl-name">${esc(o.preparedBy || '')}</div><div class="dl-line">Datum a podpis</div></div>
           <div><div class="inv-lbl">Převzal (odběratel)</div><div class="dl-name">&nbsp;</div><div class="dl-line">Jméno, datum, podpis a razítko</div></div>
         </div>
-        ${sample ? `<div class="dl-qr"><div class="sample-qr">${sampleQrSvg(o)}</div><div class="small">Obsah zásilky je i v tomto QR kódu (stejný je na krabici). Naskenujte ho fotoaparátem v mobilu.</div></div>` : ''}
+        ${sample ? `<div class="dl-qr"><div class="sample-qr">${sampleQrSvg(o)}</div><div class="small">Obsah zásilky je i v tomto QR kódu (stejný je na krabici). Načte ho mobil nebo 2D čtečka. Pro běžné ruční čtečky jsou níže čárové kódy GS1-128 každé položky.</div></div><div class="dl-codes">${itemCodesHtml(sampleItemCodes(o))}</div>` : ''}
         <div class="inv-foot">Zboží převzato v pořádku, v uvedeném množství a bez viditelného poškození.${o.preparedBy ? `<div class="small muted">Vychystal: ${esc(o.preparedBy)}${o.preparedAt ? ' · ' + fmtDate(o.preparedAt) : ''}</div>` : ''}</div>
       </div>
       <div class="row no-print" style="margin-top:14px"><button class="btn" id="dlPrint"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Tisknout / uložit PDF</button><button class="btn secondary" id="dlBilling"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Údaje odběratele</button><a class="btn secondary" href="#/objednavka?id=${o.id}">← Zpět na ${sample ? 'vzorky' : 'objednávku'}</a></div>
       <p class="muted small no-print">Dodací list je bez cen. Vytiskni ho 2× – jeden podepsaný zůstává u vás, druhý dostane odběratel.${notAll.length && (o.status === 'ready' || o.status === 'done') ? ` Pozor: některé položky nebyly dodány v plném objednaném množství.` : ''}</p>`;
     drawBarcode($('#dlBarcode', el), o.no);
+    if (sample) drawItemCodes(el, sampleItemCodes(o));
     $('#dlPrint', el).onclick = () => window.print();
     $('#dlBilling', el).onclick = async () => { if (await billingDialog(o)) render(); };
   };
@@ -2519,7 +2546,8 @@
       'Vybere <b>firmu</b> z adresáře (stačí začít psát název) a přidá produkty stejně jako u objednávky, i s trvanlivostí.',
       'Sklad vzorky vychystá v mobilu úplně stejně jako objednávku: ťuknout, naskenovat, u zboží na kila zvážit kusy.',
       'Po <b>Ukončeno – připraveno</b> se vytiskne <b>Štítek na krabici</b> a <b>Dodací list</b>. Vzorky nemají cenu ani fakturu.',
-      'Na štítku je <b>QR kód</b> se seznamem všeho v krabici (EAN, počet, trvanlivost, LOT a cena bez DPH). Firma ho načte obyčejným fotoaparátem v mobilu.',
+      'Na štítku je <b>QR kód</b> se seznamem všeho v krabici (EAN, počet, trvanlivost, LOT a cena bez DPH). Firma ho načte fotoaparátem v mobilu nebo 2D čtečkou.',
+      'Pod QR kódem jsou <b>čárové kódy jednotlivých položek</b> (GS1-128: EAN, trvanlivost, počet nebo váha, LOT). Ty přečte i obyčejná ruční čtečka. Při víc než 5 položkách jsou na dodacím listu.',
       'Když krabice odejde, ťukni na <b>Odesláno / předáno</b>.'] },
     { id: 'firmy', icon: 'building', who: 'Kancelář', title: 'Adresář firem', go: ['#/firmy', 'Otevřít Adresář firem'], steps: [
       'V menu otevři <b>Adresář firem</b>. Firmy z dřívějších objednávek načteš tlačítkem <b>Načíst do adresáře</b>.',

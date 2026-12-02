@@ -601,3 +601,7 @@ details.pf-more[open] > summary { margin-bottom: 6px; }
 .sample-label .ean-bc { display: block; width: auto !important; max-width: 60mm; height: auto; margin: 2px 0 4px; }
 .dl-qr { display: flex; gap: 14px; align-items: center; margin-top: 12px; }
 .dl-qr .sample-qr svg { width: 38mm; max-width: 38mm; margin: 0; }
+.item-code { margin: 6px 0; break-inside: avoid; }
+.item-code-name { font-size: 11px; color: #222; }
+.label .item-code svg, .dl-codes svg { width: auto !important; max-width: 100%; height: auto; display: block; }
+.dl-codes { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 16px; margin-top: 10px; }
