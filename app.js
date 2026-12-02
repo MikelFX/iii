@@ -109,7 +109,7 @@
     inbound: ['admin', 'office'],   // avíza palet pro slepý příjem (sklad je počítá bez očekávaných počtů)
     invoice: ['admin', 'office'],   // nastavení fakturace a tisk faktury
     shared: ['admin', 'office'],
-    sections: ['admin', 'office'],  // mapa skladu: upravit texty na regálech    // společná nastavení aplikace, export dat
+    sections: ['admin', 'office', 'sklad'],  // mapa skladu: texty na regálech a zařazení sýrů (smí všichni)    // společná nastavení aplikace, export dat
     admin: ['admin']                // uživatelé a role, obnova zálohy, mazání dat, databáze
   };
   const can = (perm) => (PERMS[perm] || []).includes(state.role);
@@ -2744,7 +2744,7 @@
       'Do pole <b>Kde najdu…</b> napiš název sýra. Regál, kde leží, se zvýrazní.',
       'Mapu zvětšíš nebo zmenšíš tlačítky <b>+</b> a <b>−</b>, v mobilu ji posuneš prstem.',
       'Mapa je jen orientační, s objednávkami ani stavem skladu nesouvisí.',
-      'Kancelář a Admin: ťukni na regál a dej <b>Přidat sýry</b>. Ukáže se seznam všech produktů, stačí na ně klikat (klik = na regál, druhý klik = sundat). Filtr <b>Jen nezařazené</b> ukáže, co ještě zbývá.',
+      'Ťukni na regál a dej <b>Přidat sýry</b>. Ukáže se seznam všech produktů, stačí na ně klikat (klik = na regál, druhý klik = sundat). Filtr <b>Jen nezařazené</b> ukáže, co ještě zbývá.',
       'Pod každým produktem jsou jeho <b>trvanlivosti</b> na skladě. Když stejný sýr s jiným datem leží jinde, ťukni jen na to datum. Při hledání se ukáže sýr, datum i regál. Prošlé a vyprodané se neukazují.',
       'Text na regálu přepíšeš přes <b>Upravit text</b>.'] },
     { id: 'prijem', icon: 'in', who: 'Sklad', title: 'Přijmout zboží', go: ['#/prijem', 'Otevřít Příjem'], steps: [
