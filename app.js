@@ -13,6 +13,9 @@
 
   const TYPE_LABEL = { receipt: 'Příjem', issue: 'Výdej', inventory: 'Inventura', adjust: 'Korekce', transfer: 'Přesun', damage: 'Škoda' };
   const ORDER_STATUS = { new: 'Nová', preparing: 'Připravuje se', ready: 'Připraveno', done: 'Vydáno', cancelled: 'Zrušeno' };
+  /** Zásilka vzorků = objednávka s `kind: 'sample'` (bez cen a faktury, jen dodací list a štítek na krabici). */
+  const isSample = (o) => !!o && o.kind === 'sample';
+  const statusLabel = (o) => (isSample(o) && o.status === 'done' ? 'Odesláno' : ORDER_STATUS[o.status]);
   const TYPE_BADGE = { receipt: 'ok', issue: 'warn', inventory: 'neutral', adjust: 'neutral', transfer: 'neutral', damage: 'danger' };
   /** Důvody škody – skladník vybírá velkým tlačítkem. */
   const DAMAGE_REASONS = [
@@ -24,7 +27,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.15.1';
+  const APP_VERSION = '0.17.0';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -110,7 +113,7 @@
   };
   const can = (perm) => (PERMS[perm] || []).includes(state.role);
   /** Stránky, kam role nesmí. */
-  const ROUTE_PERM = { '/palety': 'inbound', '/paleta': 'inbound', '/faktura': 'invoice' };
+  const ROUTE_PERM = { '/palety': 'inbound', '/paleta': 'inbound', '/faktura': 'invoice', '/firmy': 'orders' };
 
   // ---------- Sklady (CZ / SK): každý má vlastní stavy, šarže, doklady i inventuru ----------
   const WAREHOUSES = [{ id: 'CZ', name: 'Sklad CZ', flag: '🇨🇿', currency: 'CZK' }, { id: 'SK', name: 'Sklad SK', flag: '🇸🇰', currency: 'EUR' }];
@@ -159,8 +162,10 @@
     updateBadges();
   }
   function updateBadges() {
-    const n = state.orders.filter(o => o.status === 'new').length;
+    const n = state.orders.filter(o => o.status === 'new' && !isSample(o)).length;
     $('#navOrders').textContent = n || ''; $('#tabOrders').textContent = n || '';
+    const vz = state.orders.filter(o => isSample(o) && (o.status === 'new' || o.status === 'preparing')).length;
+    $('#navSamples').textContent = vz || '';
     const pal = state.inbound.filter(x => x.status === 'open' || x.status === 'counting').length; // palety čekající na přepočítání
     $('#navInbound').textContent = pal || ''; $('#tabInbound').textContent = pal || '';
   }
@@ -984,13 +989,15 @@
     const zero = state.products.filter(p => stockOf(p, wh) <= 0);
     const totalValue = can('prices') ? state.products.reduce((s, p) => s + (priceOf(p, wh) || 0) * stockOf(p, wh), 0) : 0;
     const recent = state.movements.filter(m => m.wh === wh || m.whTo === wh).slice(0, 8);
-    const openOrders = state.orders.filter(o => o.status === 'new' || o.status === 'preparing');
+    const openOrders = state.orders.filter(o => !isSample(o) && (o.status === 'new' || o.status === 'preparing'));
+    const openSamples = state.orders.filter(o => isSample(o) && (o.status === 'new' || o.status === 'preparing'));
     const inboundWait = (state.inbound || []).filter(x => x.status === 'open' || x.status === 'counting').length;
     const tile = (href, icon, title, sub, n) => `<a class="tile" href="${href}"><span class="tile-ic">${I(icon)}</span><span class="tile-tx"><strong>${title}</strong><small>${sub}</small></span>${n ? `<span class="tile-n">${n}</span>` : ''}</a>`;
     el.innerHTML = `
       <div class="row between dash-head"><div><div class="muted">Pracuješ ve skladu</div><h2>${whInfo(wh).flag} ${esc(whName(wh))}</h2></div><button class="btn secondary" id="dashWh">${I('swap')} Přepnout sklad</button></div>
       <div class="tiles">
         ${tile('#/objednavky', 'orders', 'Objednávky', openOrders.length ? 'čeká na vyřízení' : can('orders') ? 'zadat a vychystat' : 'vychystat', openOrders.length)}
+        ${openSamples.length ? tile('#/vzorky', 'sample', 'Vzorky', 'zásilky vzorků k vychystání', openSamples.length) : ''}
         ${tile('#/prijem', 'in', 'Příjem', 'zboží přijelo na sklad')}
         ${inboundWait ? tile(can('inbound') ? '#/palety' : '#/prijem', 'package', 'Palety k přepočítání', 'slepý příjem palet', inboundWait) : ''}
         ${tile('#/vydej', 'out', 'Výdej', 'zboží odchází bez objednávky')}
@@ -1598,26 +1605,127 @@
   async function saveOrder(o) { o.updatedAt = Date.now(); await DB.put('orders', o); await loadAll(); return o; }
   const orderById = (id) => state.orders.find(o => o.id === id);
 
+  // ---------- Adresář firem (odběratelé a firmy pro vzorky) ----------
+  // Uloženo v nastavení pod klíčem `companies` (seznam), takže se sdílí přes společnou databázi a nepotřebuje změnu v Supabase.
+  const companies = () => (Array.isArray(state.settings.companies) ? state.settings.companies : []);
+  const sameName = (a, b) => normTxt(a).trim() === normTxt(b).trim();
+  const companyByName = (name) => (normTxt(name).trim() ? companies().find(c => sameName(c.name, name)) : null);
+  /** Jména pro našeptávání: adresář + odběratelé z dřívějších objednávek, abecedně. */
+  const companyNames = () => {
+    const seen = new Map();
+    [...companies().map(c => c.name), ...state.orders.map(x => x.customer)].filter(Boolean).forEach(n => { const k = normTxt(n).trim(); if (!seen.has(k)) seen.set(k, n.trim()); });
+    return [...seen.values()].sort((a, b) => a.localeCompare(b, 'cs'));
+  };
+  /** Změna adresáře nad čerstvým stavem z databáze (dvě kanceláře najednou si nepřepíšou firmy). */
+  async function updateCompanies(fn) {
+    let list = companies();
+    try { const fresh = await DB.get('settings', 'companies'); if (fresh && Array.isArray(fresh.value)) list = fresh.value; } catch (_) {}
+    list = JSON.parse(JSON.stringify(list));
+    const out = fn(list) || list;
+    out.sort((a, b) => a.name.localeCompare(b.name, 'cs'));
+    await setSetting('companies', out); return out;
+  }
+  /** Po uložení objednávky / vzorků: nová firma se sama přidá do adresáře, chybějící údaje se doplní. */
+  async function rememberCompany(o) {
+    if (!can('orders') || !o.customer) return;
+    const has = companyByName(o.customer);
+    const data = { address: o.custAddress || '', ico: o.custIco || '', dic: o.custDic || '' };
+    if (has && ['address', 'ico', 'dic'].every(k => has[k] || !data[k])) return;
+    await updateCompanies(list => {
+      const c = list.find(x => sameName(x.name, o.customer));
+      if (c) { ['address', 'ico', 'dic'].forEach(k => { if (!c[k] && data[k]) c[k] = data[k]; }); c.updatedAt = Date.now(); }
+      else list.push({ id: uid(), name: o.customer.trim(), ...data, contact: '', note: '', createdAt: Date.now(), createdBy: state.user });
+    });
+  }
+  /** Okno firmy. Vrací vyplněná pole, 'delete', nebo null. */
+  function companyDialog(c = null) {
+    const x = c || { name: '', address: '', ico: '', dic: '', contact: '', note: '' };
+    return dialog(`
+      <div class="modal-head"><strong>${c ? 'Upravit firmu' : 'Nová firma'}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <form id="coForm">
+        <div class="field"><label>Název firmy</label><input name="name" required value="${esc(x.name)}" placeholder="např. Prodejna Brno s.r.o." autocomplete="off"></div>
+        <div class="field"><label>Adresa</label><input name="address" value="${esc(x.address)}" placeholder="Ulice 1, 602 00 Brno"></div>
+        <div class="grid2"><div class="field"><label>IČO</label><input name="ico" value="${esc(x.ico)}"></div><div class="field"><label>DIČ / IČ DPH</label><input name="dic" value="${esc(x.dic)}"></div></div>
+        <div class="field"><label>Kontakt (jméno, telefon, e-mail)</label><input name="contact" value="${esc(x.contact)}"></div>
+        <div class="field"><label>Poznámka</label><input name="note" value="${esc(x.note)}" placeholder="např. závoz jen dopoledne"></div>
+        <div class="row" style="justify-content:flex-end">${c ? `<button type="button" class="btn danger" id="coDelete" style="margin-right:auto">${I('trash')} Smazat</button>` : ''}<button type="button" class="btn secondary" data-close>Zrušit</button><button class="btn" type="submit">Uložit firmu</button></div>
+      </form>`, { onOpen(card, close) {
+        $('#coForm', card).onsubmit = (e) => { e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); Object.keys(f).forEach(k => { f[k] = String(f[k]).trim(); }); if (!f.name) return; close(f); };
+        const d = $('#coDelete', card); if (d) d.onclick = () => close('delete');
+      } });
+  }
+  routes['/firmy'] = async (el) => {
+    setTitle('Adresář firem');
+    let q = '';
+    const usage = (name) => state.orders.filter(o => o.customer && sameName(o.customer, name));
+    const draw = () => {
+      const t = normTxt(q);
+      const list = companies().filter(c => !t || normTxt([c.name, c.address, c.ico, c.contact].join(' ')).includes(t));
+      $('#coList', el).innerHTML = list.length ? `<div class="list">${list.map(c => { const u = usage(c.name); const vz = u.filter(isSample).length; return `<div class="item clickable" data-co="${c.id}">
+          <div class="grow"><div class="name">${esc(c.name)}</div>
+            <div class="code">${[c.address, c.ico ? 'IČO ' + c.ico : '', c.contact].filter(Boolean).map(esc).join(' · ') || '<span class="muted">bez dalších údajů</span>'}</div>
+            ${c.note ? `<div class="small muted">${esc(c.note)}</div>` : ''}</div>
+          <span class="small muted" style="text-align:right">${u.length - vz} obj.${vz ? `<br>${vz}× vzorky` : ''}</span></div>`; }).join('')}</div>`
+        : `<div class="empty"><div class="big">${I('building')}</div>${q ? 'Nic nenalezeno.' : 'Adresář je zatím prázdný. Přidej firmu, nebo načti firmy z dřívějších objednávek.'}</div>`;
+      $$('[data-co]', el).forEach(d => d.onclick = () => edit(companies().find(c => c.id === d.dataset.co)));
+    };
+    const edit = async (c) => {
+      const f = await companyDialog(c);
+      if (f === 'delete' && c) {
+        if (await confirmDlg('Smazat firmu', `Smazat „${c.name}“ z adresáře? Objednávky a vzorky zůstanou beze změny.`, 'Smazat', true)) { await updateCompanies(list => list.filter(x => x.id !== c.id)); toast('Firma smazána'); render(); }
+        return;
+      }
+      if (!f || typeof f !== 'object') return;
+      const dup = companyByName(f.name); if (dup && (!c || dup.id !== c.id)) { toast(`Firma „${dup.name}“ už v adresáři je`, 3500); return; }
+      await updateCompanies(list => { const x = c && list.find(y => y.id === c.id); if (x) Object.assign(x, f, { updatedAt: Date.now() }); else list.push({ id: uid(), ...f, createdAt: Date.now(), createdBy: state.user }); });
+      toast(c ? 'Firma upravena' : 'Firma přidána'); render();
+    };
+    const missing = companyNames().filter(n => !companyByName(n));
+    el.innerHTML = `
+      <div class="row between" style="margin-bottom:12px">
+        <input id="coSearch" type="search" placeholder="Hledat firmu, adresu, IČO…" style="flex:1;min-width:180px">
+        <button class="btn" id="coNew">${I('plus')} Nová firma</button>
+      </div>
+      ${missing.length ? `<div class="card"><div class="row between"><span>Z dřívějších objednávek: ${missing.length} ${missing.length === 1 ? 'firma ještě není' : missing.length < 5 ? 'firmy ještě nejsou' : 'firem ještě není'} v adresáři.</span><button class="btn secondary" id="coImport">${I('plus')} Načíst do adresáře</button></div></div>` : ''}
+      <div id="coList"></div>
+      <p class="muted small">Firmy z adresáře se nabízejí v <b>Nové objednávce</b> a u <b>Vzorků</b>: stačí začít psát název a vybrat. Fakturační údaje se doplní samy. Firma z nové objednávky se do adresáře přidá automaticky.</p>`;
+    $('#coSearch', el).oninput = (e) => { q = e.target.value; draw(); };
+    $('#coNew', el).onclick = () => edit(null);
+    const im = $('#coImport', el); if (im) im.onclick = async () => {
+      await updateCompanies(list => {
+        for (const name of missing) {
+          if (list.some(x => sameName(x.name, name))) continue;
+          const o = state.orders.find(x => x.customer && sameName(x.customer, name) && (x.custAddress || x.custIco || x.custDic)) || {};
+          list.push({ id: uid(), name, address: o.custAddress || '', ico: o.custIco || '', dic: o.custDic || '', contact: '', note: '', createdAt: Date.now(), createdBy: state.user });
+        }
+      });
+      toast(`Načteno ${missing.length} firem`); render();
+    };
+    draw();
+  };
+
   /** Formulář objednávky (nová / úprava). Vrací uloženou objednávku nebo null. */
-  async function orderForm(order = null) {
-    let o = order ? JSON.parse(JSON.stringify(order)) : { id: uid(), no: '', ts: Date.now(), status: 'new', customer: '', note: '', rawText: '', items: [], createdBy: state.user, wh: state.wh, custAddress: '', custIco: '', custDic: '' };
+  async function orderForm(order = null, kind = 'order') {
+    let o = order ? JSON.parse(JSON.stringify(order)) : { id: uid(), no: '', ts: Date.now(), status: 'new', customer: '', note: '', rawText: '', items: [], createdBy: state.user, wh: state.wh, custAddress: '', custIco: '', custDic: '', ...(kind === 'sample' ? { kind: 'sample' } : {}) };
     if (!o.wh) o.wh = state.wh;
+    const sample = isSample(o);
     const ai = DB.mode === 'remote';
     const whLocked = o.items.some(i => i.picked != null); // už se vydává → sklad nejde měnit
-    const customers = [...new Set(state.orders.map(x => x.customer).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'cs'));
+    const customers = companyNames();
     return new Promise((resolve) => {
       dialog(`
-        <div class="modal-head"><strong>${order ? 'Upravit objednávku' : 'Nová objednávka'}</strong><button class="iconbtn" data-close><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+        <div class="modal-head"><strong>${sample ? (order ? 'Upravit vzorky' : 'Nové vzorky') : order ? 'Upravit objednávku' : 'Nová objednávka'}</strong><button class="iconbtn" data-close><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
         <div class="grid2">
           <div class="field"><label>Sklad, ze kterého se vydává</label><select id="ofWh" ${whLocked ? 'disabled title="Už se vydává – sklad nejde změnit"' : ''}>${WAREHOUSES.map(w => `<option value="${w.id}" ${w.id === o.wh ? 'selected' : ''}>${w.flag} ${esc(w.name)}</option>`).join('')}</select></div>
-          <div class="field"><label>Odběratel / pro koho</label><input id="ofCustomer" list="custList" value="${esc(o.customer)}" placeholder="např. Prodejna Brno" autocomplete="off"><datalist id="custList">${customers.map(c => `<option value="${esc(c)}">`).join('')}</datalist></div>
+          <div class="field"><label>${sample ? 'Firma, které vzorky posíláme' : 'Odběratel / pro koho'}</label><input id="ofCustomer" list="custList" value="${esc(o.customer)}" placeholder="${customers.length ? 'začni psát a vyber z adresáře' : 'např. Prodejna Brno'}" autocomplete="off"><datalist id="custList">${customers.map(c => `<option value="${esc(c)}">`).join('')}</datalist></div>
         </div>
-        <details class="field" ${o.custAddress || o.custIco || o.custDic ? 'open' : ''}><summary class="small">Fakturační údaje odběratele (na fakturu)</summary>
+        ${sample ? `<p class="muted small" style="margin-top:-4px">Vzorky jsou bez cen a bez faktury. Po vychystání se vytiskne dodací list a štítek na krabici s QR kódem obsahu.</p><label class="row small" style="gap:8px;margin-bottom:10px"><input type="checkbox" id="ofQrPrices" style="width:auto" ${o.qrPrices === false ? '' : 'checked'}> Ceny bez DPH jen v QR kódu na krabici (ukážou se až po naskenování)</label>` : ''}
+        <details class="field" ${sample ? 'style="display:none"' : ''} ${o.custAddress || o.custIco || o.custDic ? 'open' : ''}><summary class="small">Fakturační údaje odběratele (na fakturu)</summary>
           <div class="field" style="margin-top:8px"><label>Adresa</label><input id="ofAddr" value="${esc(o.custAddress || '')}" placeholder="Ulice 1, 602 00 Brno"></div>
           <div class="grid2"><div class="field"><label>IČO</label><input id="ofIco" value="${esc(o.custIco || '')}"></div><div class="field"><label>DIČ / IČ DPH</label><input id="ofDic" value="${esc(o.custDic || '')}"></div></div>
         </details>
         <div class="field"><label>Poznámka / termín</label><input id="ofNote" value="${esc(o.note)}" placeholder="např. do pátku"></div>
-        <div class="field"><label>Text objednávky (vlož z e-mailu, každá položka na řádek)</label><textarea id="ofText" rows="4" placeholder="150 ks sýr eidam&#10;20 kg kuřecí prsa&#10;mouka 50">${esc(o.rawText)}</textarea></div>
+        <div class="field"><label>${sample ? 'Seznam vzorků' : 'Text objednávky'} (vlož z e-mailu, každá položka na řádek)</label><textarea id="ofText" rows="4" placeholder="150 ks sýr eidam&#10;20 kg kuřecí prsa&#10;mouka 50">${esc(o.rawText)}</textarea></div>
         <div class="row" style="margin-bottom:12px">
           <button class="btn ${ai ? '' : 'secondary'}" id="ofParse">${ai ? '<svg class="ic" aria-hidden="true"><use href="#i-sparkles"/></svg> Rozpoznat položky (AI)' : '<svg class="ic" aria-hidden="true"><use href="#i-search"/></svg> Rozpoznat položky'}</button>
           ${ai ? '<button class="btn secondary" id="ofPhoto"><svg class="ic" aria-hidden="true"><use href="#i-camera"/></svg> Z fotky</button>' : ''}
@@ -1642,10 +1750,13 @@
             if (lots.length === 1 && lots[0].useBy) return `<div class="small muted"><svg class="ic" aria-hidden="true"><use href="#i-calendar"/></svg> jediná šarže ${lotLabel(lots[0].useBy)} (${fmtQty(lots[0].qty)} ${esc(it.unit)})</div>`;
             return '';
           };
-          // Známý odběratel → doplní se jeho fakturační údaje z poslední objednávky.
+          // Firma z adresáře (nebo z dřívější objednávky) → doplní se její fakturační údaje.
           $('#ofCustomer', card).onchange = () => {
-            const prev = state.orders.find(x => x.customer === $('#ofCustomer', card).value.trim() && (x.custAddress || x.custIco || x.custDic));
-            if (!prev) return;
+            const name = $('#ofCustomer', card).value.trim();
+            const c = companyByName(name);
+            const prev = c && (c.address || c.ico || c.dic) ? { custAddress: c.address, custIco: c.ico, custDic: c.dic } : state.orders.find(x => x.customer === name && (x.custAddress || x.custIco || x.custDic));
+            if (c && c.name !== name) $('#ofCustomer', card).value = c.name; // sjednotí velká/malá písmena podle adresáře
+            if (!prev || sample) return;
             if (!$('#ofAddr', card).value) $('#ofAddr', card).value = prev.custAddress || '';
             if (!$('#ofIco', card).value) $('#ofIco', card).value = prev.custIco || '';
             if (!$('#ofDic', card).value) $('#ofDic', card).value = prev.custDic || '';
@@ -1705,12 +1816,19 @@
           $('#ofSave', card).onclick = async () => {
             o.customer = $('#ofCustomer', card).value.trim(); o.note = $('#ofNote', card).value.trim(); o.rawText = $('#ofText', card).value;
             if (!whLocked) o.wh = whSel();
+            if (sample) o.qrPrices = $('#ofQrPrices', card).checked;
             o.custAddress = $('#ofAddr', card).value.trim(); o.custIco = $('#ofIco', card).value.trim(); o.custDic = $('#ofDic', card).value.trim();
             o.items = o.items.filter(i => i.qty > 0 || i.picked != null);
             o.items.forEach(i => { i.id = i.id || uid(); });
-            if (!o.items.length) return toast('Objednávka nemá žádné položky');
-            if (!o.no) { const seq = (state.settings.orderSeq || 0) + 1; await setSetting('orderSeq', seq); o.no = `O-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}`; }
-            await saveOrder(o); close('saved'); resolve(o);
+            if (!o.items.length) return toast(sample ? 'Zásilka vzorků nemá žádné položky' : 'Objednávka nemá žádné položky');
+            if (sample && !o.customer) return toast('Napiš nebo vyber firmu, které vzorky posíláme');
+            if (!o.no) {
+              const key = sample ? 'sampleSeq' : 'orderSeq'; const seq = (state.settings[key] || 0) + 1; await setSetting(key, seq);
+              o.no = `${sample ? 'VZ' : 'O'}-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}`;
+            }
+            await saveOrder(o);
+            try { await rememberCompany(o); } catch (_) {} // adresář je pomocník – chyba zápisu nesmí zablokovat objednávku
+            close('saved'); resolve(o);
           };
         }
       }).then(r => { if (r !== 'saved') resolve(null); });
@@ -1720,7 +1838,7 @@
   let orderFilter = 'open';
   routes['/objednavky'] = async (el) => {
     setTitle('Objednávky');
-    const list = state.orders.filter(o => orderFilter === 'all' || (orderFilter === 'open' ? (o.status === 'new' || o.status === 'preparing') : o.status === orderFilter));
+    const list = state.orders.filter(o => !isSample(o)).filter(o => orderFilter === 'all' || (orderFilter === 'open' ? (o.status === 'new' || o.status === 'preparing') : o.status === orderFilter));
     el.innerHTML = `
       <div class="row between" style="margin-bottom:12px">
         <div class="chips" style="margin:0">${[['open', 'K vyřízení'], ['ready', 'Připravené'], ['done', 'Vydané'], ['all', 'Vše']].map(([k, l]) => `<span class="chip ${orderFilter === k ? 'active' : ''}" data-f="${k}">${l}</span>`).join('')}</div>
@@ -1737,6 +1855,61 @@
     $$('[data-oid]', el).forEach(d => d.onclick = () => location.hash = `#/objednavka?id=${d.dataset.oid}`);
   };
 
+
+  // ---------- Vzorky: zásilka vzorků firmě (stejné vychystání jako objednávka, bez faktury) ----------
+  let sampleFilter = 'open';
+  routes['/vzorky'] = async (el) => {
+    setTitle('Vzorky');
+    const all = state.orders.filter(isSample);
+    const list = all.filter(o => sampleFilter === 'all' || (sampleFilter === 'open' ? (o.status === 'new' || o.status === 'preparing') : o.status === sampleFilter));
+    el.innerHTML = `
+      <div class="row between" style="margin-bottom:12px">
+        <div class="chips" style="margin:0">${[['open', 'K vychystání'], ['ready', 'Připravené'], ['done', 'Odeslané'], ['all', 'Vše']].map(([k, l]) => `<span class="chip ${sampleFilter === k ? 'active' : ''}" data-f="${k}">${l}</span>`).join('')}</div>
+        ${can('orders') ? `<button class="btn" id="vzNew">${I('plus')} Nové vzorky</button>` : ''}
+      </div>
+      <p class="muted small" style="margin-top:0">Vzorky pro firmy: vychystávají se skenem stejně jako objednávka a odepíšou se ze skladu. Nemají fakturu, jen dodací list a štítek na krabici s QR kódem obsahu.</p>
+      ${list.length ? `<div class="list">${list.map(o => `<div class="item clickable" data-oid="${o.id}">
+        <div class="grow"><div class="name">${esc(o.no)} · ${esc(o.customer || 'bez firmy')}</div>
+          <div class="code">${whBadge(o.wh)} ${o.items.length} položek · ${fmtDate(o.ts)}${o.note ? ' · ' + esc(o.note) : ''}${o.createdBy ? ' · ' + esc(o.createdBy) : ''}${o.deliveryNo ? ' · ' + esc(o.deliveryNo) : ''}</div></div>
+        <span class="badge status-${o.status}">${statusLabel(o)}</span></div>`).join('')}</div>`
+        : `<div class="empty"><div class="big">${I('sample')}</div>${all.length ? 'V tomto filtru nic není.' : 'Zatím žádné vzorky.'}</div>`}`;
+    $$('.chip', el).forEach(c => c.onclick = () => { sampleFilter = c.dataset.f; render(); });
+    const nb = $('#vzNew', el); if (nb) nb.onclick = async () => { const o = await orderForm(null, 'sample'); if (o) location.hash = `#/objednavka?id=${o.id}`; };
+    $$('[data-oid]', el).forEach(d => d.onclick = () => location.hash = `#/objednavka?id=${d.dataset.oid}`);
+  };
+
+  /** Text QR kódu na krabici se vzorky: obyčejný čitelný text, takže ho ukáže každý mobil (fotoaparát / čtečka QR).
+   *  Obsahuje EAN, množství, trvanlivost, LOT a cenu bez DPH (když ji produkt má). compact = bez názvů (velká zásilka). */
+  function sampleQrText(o, compact = false) {
+    const wh = o.wh; const cfg = invoiceCfg(wh); const lines = deliveryLines(o);
+    const money = (n) => fmtMoney(n, wh).replace(/ /g, ' ');
+    const day = (d) => { const [y, m, dd] = String(d).split('-'); return `${dd}.${m}.${y}`; };
+    let total = 0, priced = 0;
+    const rows = lines.map((l, n) => {
+      const p = l.productId ? productById(l.productId) : null;
+      const price = o.qrPrices === false ? null : priceOf(p, wh);
+      const lots = l.lots.map(x => [x.useBy ? 'do ' + day(x.useBy) : '', x.lotNo ? 'LOT ' + x.lotNo : '', x.qty != null ? `(${fmtQty(x.qty)} ${l.unit})` : ''].filter(Boolean).join(' ')).join(', ');
+      let priceTxt = '';
+      if (price != null) { const v = round2(price * Number(l.qty || 0)); total = round2(total + v); priced++; priceTxt = `cena ${money(price)}/${l.unit} bez DPH = ${money(v)}`; }
+      const qty = `${fmtQty(l.qty)} ${l.unit}${l.weights && l.weights.length > 1 ? ' (' + l.weights.map(fmtQty).join('+') + ')' : ''}`;
+      return compact ? [`${n + 1}) EAN ${l.code} | ${qty}`, lots, priceTxt].filter(Boolean).join(' | ')
+        : [`${n + 1}) ${l.name}`, `EAN ${l.code}`, [qty, lots].filter(Boolean).join(' | '), priceTxt].filter(Boolean).join('\n');
+    });
+    return [`IMCO – vzorky ${o.no}`, `Pro: ${o.customer || '-'}`, `Datum: ${fmtDay(dayStr(o.preparedAt || o.ts))}`, cfg.name ? `Od: ${cfg.name}` : '', `Položek: ${lines.length}`, '',
+      rows.join(compact ? '\n' : '\n\n'), priced ? `\nCelkem bez DPH: ${money(total)}${priced < lines.length ? ' (jen položky s cenou)' : ''}` : '']
+      .filter((x, i) => x !== '' || i === 5).join('\n').trim();
+  }
+  /** QR kód obsahu krabice jako SVG (vendor/qrcode-generator.js). Velká zásilka → kratší text bez názvů. */
+  function sampleQrSvg(o) {
+    if (typeof qrcode !== 'function') return '<div class="muted small">QR kód nelze vytvořit (chybí knihovna).</div>';
+    qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+    for (const [compact, ecc] of [[false, 'M'], [false, 'L'], [true, 'L']]) {
+      try { const q = qrcode(0, ecc); q.addData(sampleQrText(o, compact), 'Byte'); q.make(); return q.createSvgTag({ cellSize: 4, margin: 2, scalable: true, alt: 'Obsah krabice' }); }
+      catch (_) { /* text je na QR příliš dlouhý – zkusí se úspornější varianta */ }
+    }
+    return '<div class="muted small">Zásilka má tolik položek, že se seznam nevejde do jednoho QR kódu. Rozděl ji na dvě krabice (dvoje vzorky).</div>';
+  }
+
   // ---------- Vychystávání objednávky (sken → vydáno → štítek) ----------
   const orderMovementOf = (o) => (o.movementId ? state.movements.find(x => x.id === o.movementId) : null);
 
@@ -1744,7 +1917,7 @@
   async function orderPick(o, itemId, qty, extra = {}) {
     const it = o.items.find(i => i.id === itemId); const p = it && productById(it.productId); if (!p) return;
     let m = orderMovementOf(o);
-    if (!m) { m = { id: uid(), type: 'issue', ts: Date.now(), docNo: await nextDocNo('issue', o.wh), items: [], by: state.user, partner: o.customer, note: `Objednávka ${o.no}`, orderId: o.id, wh: o.wh, whTo: null }; o.movementId = m.id; }
+    if (!m) { m = { id: uid(), type: 'issue', ts: Date.now(), docNo: await nextDocNo('issue', o.wh), items: [], by: state.user, partner: o.customer, note: `${isSample(o) ? 'Vzorky' : 'Objednávka'} ${o.no}`, ...(isSample(o) ? { sample: true } : {}), orderId: o.id, wh: o.wh, whTo: null }; o.movementId = m.id; }
     const old = m.items.find(l => l.orderItemId === itemId);
     if (old) { setStockOf(p, o.wh, stockOf(p, o.wh) + old.qty); returnToBatches(p, old.batches, old.qty, o.wh); m.items = m.items.filter(l => l !== old); }
     const line = applyLine(p, 'issue', { qty, weights: extra.weights || null, lot: it.lot || null }, o.wh);
@@ -1838,6 +2011,7 @@
     if (!o) { location.hash = '#/objednavky'; return; }
     setTitle(o.no);
     o.items.forEach(i => { i.id = i.id || uid(); });
+    const sample = isSample(o);
     const editable = o.status === 'new' || o.status === 'preparing';
     const unmatched = o.items.filter(i => !i.productId);
     const picked = o.items.filter(i => i.picked != null);
@@ -1893,30 +2067,33 @@
       <div class="card">
         <div class="row between">
           <div><h2>${esc(o.no)} ${whBadge(o.wh)}</h2><div class="muted">${esc(o.customer || 'bez odběratele')}${o.custIco ? ' · IČO ' + esc(o.custIco) : ''} · ${fmtDate(o.ts)}${o.createdBy ? ' · zadal ' + esc(o.createdBy) : ''}</div>${o.note ? `<div style="margin-top:6px"><svg class="ic" aria-hidden="true"><use href="#i-note"/></svg> ${esc(o.note)}</div>` : ''}</div>
-          <span class="badge status-${o.status}" style="font-size:14px">${ORDER_STATUS[o.status]}</span>
+          <span class="badge status-${o.status}" style="font-size:14px">${statusLabel(o)}</span>
         </div>
+        ${sample ? `<div class="small" style="margin-top:6px"><span class="badge neutral">${I('sample')} Vzorky</span> <span class="muted">bez cen a bez faktury</span></div>` : ''}
         ${o.status === 'ready' || o.status === 'done' ? `<div class="muted small" style="margin-top:8px">Připravil ${esc(o.preparedBy || '—')} ${o.preparedAt ? fmtDate(o.preparedAt) : ''}${o.movementId ? ' · výdejka <a href="#" id="ordMv">zobrazit</a>' : ''}${o.deliveryNo ? ' · dodací list ' + esc(o.deliveryNo) : ''}${o.invoiceNo ? ' · faktura ' + esc(o.invoiceNo) : ''}</div>` : ''}
-        ${o.status === 'ready' ? `<div class="slot-line"><span class="slot-badge"><svg class="ic" aria-hidden="true"><use href="#i-pin"/></svg> ${o.slot ? esc(o.slot) : '—'}</span><span class="grow muted small">${o.slot ? `Paleta stojí na místě <strong>${esc(o.slot)}</strong> (${o.slot[0] === 'P' ? 'přední část' : 'zadní část'} skladu) a čeká na vydání.` : 'Všechna místa jsou obsazená – paleta nemá přidělené místo.'}</span><button class="btn sm secondary" id="ordSlot">Změnit místo</button><a class="btn sm secondary" href="#/sklad3d?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-warehouse"/></svg> Ukázat ve 3D</a></div>` : ''}
+        ${o.status === 'ready' && !sample ? `<div class="slot-line"><span class="slot-badge"><svg class="ic" aria-hidden="true"><use href="#i-pin"/></svg> ${o.slot ? esc(o.slot) : '—'}</span><span class="grow muted small">${o.slot ? `Paleta stojí na místě <strong>${esc(o.slot)}</strong> (${o.slot[0] === 'P' ? 'přední část' : 'zadní část'} skladu) a čeká na vydání.` : 'Všechna místa jsou obsazená – paleta nemá přidělené místo.'}</span><button class="btn sm secondary" id="ordSlot">Změnit místo</button><a class="btn sm secondary" href="#/sklad3d?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-warehouse"/></svg> Ukázat ve 3D</a></div>` : ''}
       </div>
       ${editable && o.wh !== state.wh ? `<div class="card" style="border-color:var(--primary)">Objednávka je ze skladu <strong>${whInfo(o.wh).flag} ${esc(whName(o.wh))}</strong>. Vydané zboží se odepíše z tohoto skladu, i když máš v zařízení vybraný ${esc(whName(state.wh))}.</div>` : ''}
-      ${o.status === 'ready' || o.status === 'done' ? `<div class="card label-card"><div class="row between"><h2><svg class="ic" aria-hidden="true"><use href="#i-tag"/></svg> Štítek, dodací list${can('invoice') ? ' a faktura' : ''}</h2><div class="row"><a class="btn" href="#/stitek?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Štítek na paletu</a><a class="btn secondary" href="#/dodaci-list?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-file"/></svg> Dodací list</a>${can('invoice') ? `<a class="btn secondary" href="#/faktura?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-orders"/></svg> Faktura</a>` : ''}</div></div><svg id="ordBarcode"></svg><p class="muted small" style="margin:6px 0 0">Naskenováním štítku (<svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> nahoře) se objednávka otevře v mobilu. ${can('invoice') ? 'Dodací list a fakturu vytiskneš z počítače.' : 'Dodací list vytiskneš z počítače.'}</p></div>` : ''}
+      ${sample && (o.status === 'ready' || o.status === 'done') ? `<div class="card label-card"><div class="row between"><h2>${I('tag')} Štítek na krabici a dodací list</h2><div class="row"><a class="btn" href="#/stitek?id=${o.id}">${I('printer')} Štítek na krabici</a><a class="btn secondary" href="#/dodaci-list?id=${o.id}">${I('file')} Dodací list</a></div></div><div id="ordQr" class="sample-qr"></div><p class="muted small" style="margin:6px 0 0">QR kód na štítku obsahuje seznam všeho v krabici (EAN, množství, trvanlivost, LOT${o.qrPrices === false ? '' : ', ceny bez DPH'}). ${o.qrPrices === false ? 'Ceny v kódu nejsou (vypnuto u těchto vzorků).' : ''} Firma ho načte obyčejným fotoaparátem v mobilu.</p></div>` : ''}
+      ${!sample && (o.status === 'ready' || o.status === 'done') ? `<div class="card label-card"><div class="row between"><h2><svg class="ic" aria-hidden="true"><use href="#i-tag"/></svg> Štítek, dodací list${can('invoice') ? ' a faktura' : ''}</h2><div class="row"><a class="btn" href="#/stitek?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Štítek na paletu</a><a class="btn secondary" href="#/dodaci-list?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-file"/></svg> Dodací list</a>${can('invoice') ? `<a class="btn secondary" href="#/faktura?id=${o.id}"><svg class="ic" aria-hidden="true"><use href="#i-orders"/></svg> Faktura</a>` : ''}</div></div><svg id="ordBarcode"></svg><p class="muted small" style="margin:6px 0 0">Naskenováním štítku (<svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> nahoře) se objednávka otevře v mobilu. ${can('invoice') ? 'Dodací list a fakturu vytiskneš z počítače.' : 'Dodací list vytiskneš z počítače.'}</p></div>` : ''}
       ${unmatched.length && editable ? `<div class="card" style="border-color:var(--danger)"><strong><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> ${unmatched.length} položek není přiřazeno k produktu</strong><div class="muted small">${can('orders') ? 'Přiřaď je přes Upravit → <svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>, jinak je nejde vydat.' : 'Nejde je vydat. Kancelář je musí přiřadit k produktu.'}</div></div>` : ''}
       ${short.length && editable ? `<div class="card" style="border-color:var(--warn)"><strong><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> Nedostatek na skladě:</strong> ${short.map(i => esc(i.name)).join(', ')}</div>` : ''}
       <div class="pick-head"><div class="row between"><h2>Položky</h2><strong id="ordProgress"></strong></div>${editable ? '<div class="pick-bar"><i id="ordBar"></i></div><p class="muted" style="margin:8px 0 0">Ťukni na položku, naskenuj její čárový kód a potvrď množství.</p>' : ''}</div><div><div id="ordItems" class="pick-list"></div>
         ${editable ? '<button class="btn secondary" id="ordScan" style="margin-top:12px"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> Naskenovat cokoli z objednávky</button>' : ''}</div>
       <div class="sticky-actions">
         ${editable ? `<button class="btn big ok" id="ordReady" style="margin-bottom:8px"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg> Ukončeno – připraveno</button>` : ''}
-        ${o.status === 'ready' ? `<button class="btn big" id="ordDone" style="margin-bottom:8px"><svg class="ic" aria-hidden="true"><use href="#i-truck"/></svg> Vydáno / předáno</button>` : ''}
+        ${o.status === 'ready' ? `<button class="btn big" id="ordDone" style="margin-bottom:8px"><svg class="ic" aria-hidden="true"><use href="#i-truck"/></svg> ${sample ? 'Odesláno / předáno' : 'Vydáno / předáno'}</button>` : ''}
       </div>
       <div class="order-more">
         <div class="row">
-          ${editable && can('orders') ? `<button class="btn secondary" id="ordEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button><button class="btn secondary" id="ordCancel">Zrušit obj.</button>` : ''}
+          ${editable && can('orders') ? `<button class="btn secondary" id="ordEdit"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Upravit</button><button class="btn secondary" id="ordCancel">${sample ? 'Zrušit vzorky' : 'Zrušit obj.'}</button>` : ''}
           ${(o.status === 'done' || o.status === 'cancelled') && can('orders') ? `<button class="btn secondary" id="ordCopy">Kopírovat jako novou</button>` : ''}
-          <span class="grow"></span><a class="btn secondary" href="#/objednavky">← Zpět</a>
+          <span class="grow"></span><a class="btn secondary" href="${sample ? '#/vzorky' : '#/objednavky'}">← Zpět</a>
         </div>
       </div>`;
     draw();
     const bc = $('#ordBarcode', el); if (bc) drawBarcode(bc, o.no);
+    const oq = $('#ordQr', el); if (oq) oq.innerHTML = sampleQrSvg(o);
     const mv = $('#ordMv', el); if (mv) mv.onclick = (e) => { e.preventDefault(); showMovement(o.movementId); };
     const ed = $('#ordEdit', el); if (ed) ed.onclick = async () => { await orderForm(o); render(); };
     const ordHandle = async (code, viaCam = false) => {
@@ -1939,6 +2116,9 @@
       if (!picked.length) { toast('Nejdřív naskenuj a vydej položky'); return; }
       if (notPicked.length && !await confirmDlg('Ukončit objednávku', `${notPicked.length} položek není vychystaných (${notPicked.map(i => i.name).join(', ')}). Nebudou odepsány ze skladu. Ukončit i tak?`, 'Ukončit')) return;
       o.status = 'ready'; o.preparedBy = state.user; o.preparedAt = Date.now();
+      if (sample) { // vzorky: krabice, bez místa pro paletu a bez faktury
+        await assignDeliveryNo(o); await saveOrder(o); toast(`${o.no} připraveno – vytiskni štítek na krabici a dodací list`, 3000); render(); return;
+      }
       assignPalletSlot(o);
       await assignDeliveryNo(o); await assignInvoiceNo(o);
       await saveOrder(o); toast(o.slot ? `${o.no} připraveno – paletu odlož na místo ${o.slot}` : `${o.no} připraveno – štítek, dodací list i faktura jsou k tisku`, o.slot ? 4500 : 2200); render();
@@ -1947,7 +2127,7 @@
     const sl = $('#ordSlot', el); if (sl) sl.onclick = async () => { if (await slotDialog(o)) render(); };
     const cp = $('#ordCopy', el); if (cp) cp.onclick = async () => {
       const items = o.items.map(i => { const c = { ...i, id: uid(), picked: null, pickedAt: null, pickedBy: null, weights: null, manual: false, pickedLots: null }; delete c.lot; return c; });
-      const n = await orderForm({ ...o, id: uid(), no: '', ts: Date.now(), status: 'new', items, preparedBy: null, preparedAt: null, movementId: null, doneAt: null, deliveryNo: null, deliveryAt: null, invoiceNo: null, invoiceAt: null, createdBy: state.user });
+      const n = await orderForm({ ...o, id: uid(), no: '', ts: Date.now(), status: 'new', items, preparedBy: null, preparedAt: null, movementId: null, doneAt: null, deliveryNo: null, deliveryAt: null, invoiceNo: null, invoiceAt: null, slot: null, createdBy: state.user });
       if (n) location.hash = `#/objednavka?id=${n.id}`;
     };
   };
@@ -1958,6 +2138,35 @@
     if (!o) { location.hash = '#/objednavky'; return; }
     setTitle(`Štítek ${o.no}`);
     const issued = o.items.filter(i => i.picked != null);
+    if (isSample(o)) {
+      const lines = deliveryLines(o);
+      el.innerHTML = `
+      <div class="label-sheet">
+        <div class="label sample-label">
+          <div class="label-head"><div class="label-no">${esc(o.no)}</div><div class="label-date"><strong>VZORKY</strong><br>${fmtDate(o.preparedAt || o.ts)}</div></div>
+          <div class="label-customer">${esc(o.customer || '')}</div>
+          <div class="sample-qr">${sampleQrSvg(o)}</div>
+          <div class="label-meta">Naskenujte QR kód mobilem: zobrazí se seznam obsahu krabice.${invoiceCfg(o.wh).name ? ' Odesílá ' + esc(invoiceCfg(o.wh).name) + '.' : ''}</div>
+          <ul class="label-items">${lines.map(l => `<li>${fmtQty(l.qty)} ${esc(l.unit)} ${esc(l.name)} <span class="mono">${esc(l.code)}</span>${l.lots.length ? ' · ' + l.lots.map(x => [x.useBy ? 'do ' + fmtDay(x.useBy) : '', x.lotNo ? 'LOT ' + esc(x.lotNo) : ''].filter(Boolean).join(' ')).join(', ') : ''}<svg class="ean-bc" data-ean="${esc(l.code)}"></svg></li>`).join('')}</ul>
+        </div>
+        <label class="row small no-print" style="gap:8px;margin-top:12px"><input type="checkbox" id="lblEans" style="width:auto"> Přidat čárový kód EAN ke každé položce (pro firmy se čtečkou)</label>
+        <div class="row no-print" style="margin-top:10px"><button class="btn" id="lblPrint">${I('printer')} Tisknout</button><a class="btn secondary" href="#/dodaci-list?id=${o.id}">${I('file')} Dodací list</a><a class="btn secondary" href="#/objednavka?id=${o.id}">← Zpět na vzorky</a></div>
+        <p class="muted small no-print">Štítek nalep na krabici. Velikost 100 × 150 mm, v dialogu tisku vyber tiskárnu štítků nebo „Uložit jako PDF“.</p>
+      </div>`;
+      const eans = () => {
+        const on = $('#lblEans', el).checked;
+        $$('.ean-bc', el).forEach(svg => {
+          svg.style.display = on && !svg.dataset.bad ? '' : 'none'; if (!on || svg.dataset.done || svg.dataset.bad) return;
+          const c = svg.dataset.ean; const fmt = /^\d{13}$/.test(c) ? 'EAN13' : /^\d{8}$/.test(c) ? 'EAN8' : 'CODE128';
+          const opt = { height: 34, fontSize: 12, margin: 2, width: 1.4, background: '#ffffff', lineColor: '#000000' };
+          try { JsBarcode(svg, c, { ...opt, format: fmt }); svg.dataset.done = '1'; }
+          catch (_) { try { JsBarcode(svg, c, { ...opt, format: 'CODE128' }); svg.dataset.done = '1'; } catch (__) { svg.dataset.bad = '1'; svg.style.display = 'none'; } }
+        });
+      };
+      $('#lblEans', el).onchange = eans; eans();
+      $('#lblPrint', el).onclick = () => window.print();
+      return;
+    }
     el.innerHTML = `
       <div class="label-sheet">
         <div class="label">
@@ -1977,7 +2186,7 @@
   // ---------- Místa pro připravené palety + 3D přehled pro kancelář ----------
   /** Přední část P1–P12, zadní Z1–Z15 (stejné jako v sklad3d.js). Hotová objednávka dostane první volné místo. */
   const PALLET_SLOTS = [...Array.from({ length: 12 }, (_, i) => 'P' + (i + 1)), ...Array.from({ length: 15 }, (_, i) => 'Z' + (i + 1))];
-  const readyOrders = () => state.orders.filter(o => o.status === 'ready').sort((a, b) => (a.preparedAt || a.ts) - (b.preparedAt || b.ts));
+  const readyOrders = () => state.orders.filter(o => o.status === 'ready' && !isSample(o)).sort((a, b) => (a.preparedAt || a.ts) - (b.preparedAt || b.ts));
   function usedSlots(exceptId) { return new Set(readyOrders().filter(o => o.id !== exceptId && o.slot).map(o => o.slot)); }
   function assignPalletSlot(o) {
     const used = usedSlots(o.id);
@@ -2154,6 +2363,7 @@
   routes['/faktura'] = async (el, params) => {
     const o = orderById(params.get('id'));
     if (!o) { location.hash = '#/objednavky'; return; }
+    if (isSample(o)) { location.replace(`#/objednavka?id=${o.id}`); return; } // vzorky se nefakturují
     if (!o.invoiceNo && (o.status === 'ready' || o.status === 'done')) { await assignInvoiceNo(o); await saveOrder(o); }
     setTitle(`Faktura ${o.invoiceNo || o.no}`);
     const cfg = invoiceCfg(o.wh); const wh = o.wh; const cur = curOf(wh);
@@ -2228,7 +2438,7 @@
       let lotList = Object.values(lots).filter(l => l.useBy || l.lotNo);
       if (!lotList.length && i.pickedLots && i.pickedLots.some(Boolean)) lotList = i.pickedLots.filter(Boolean).map(u => ({ useBy: u, lotNo: null, qty: null }));
       const multi = lotList.length > 1;
-      return { name: i.name, code: i.code || (p && p.code) || '', unit: i.unit, qty: i.picked ?? i.qty, kg: lineKg(i.unit, i.picked ?? i.qty, p), ordered: i.qty, picked: i.picked != null, weights: i.weights,
+      return { productId: i.productId || null, name: i.name, code: i.code || (p && p.code) || '', unit: i.unit, qty: i.picked ?? i.qty, kg: lineKg(i.unit, i.picked ?? i.qty, p), ordered: i.qty, picked: i.picked != null, weights: i.weights,
         lots: lotList.map(l => ({ ...l, qty: multi ? l.qty : null })) };
     });
   }
@@ -2243,7 +2453,8 @@
     if (!o) { location.hash = '#/objednavky'; return; }
     if (!o.deliveryNo && (o.status === 'ready' || o.status === 'done')) { await assignDeliveryNo(o); await saveOrder(o); }
     setTitle(`Dodací list ${o.deliveryNo || o.no}`);
-    const cfg = invoiceCfg(o.wh); const wh = o.wh;
+    const cfg = invoiceCfg(o.wh); const wh = o.wh; const sample = isSample(o);
+    const docWord = sample ? 'vzorky' : 'objednávka';
     const lines = deliveryLines(o);
     const issue = dayStr(o.deliveryAt || o.preparedAt || Date.now());
     const kg = round3(lines.reduce((s, l) => s + (l.kg || 0), 0)); const kgAll = lines.every(l => l.kg != null);
@@ -2252,15 +2463,15 @@
     const missingDl = o.items.some(i => i.picked != null) ? o.items.filter(i => i.picked == null || i.picked === 0) : [];
     el.innerHTML = `
       ${!cfg.name ? `<div class="card no-print" style="border-color:var(--warn)"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> Chybí údaje dodavatele (název, adresa, IČO…). Doplň je v <a href="#/nastaveni">Nastavení → Fakturace</a> pro ${esc(whName(wh))}.</div>` : ''}
-      ${o.status !== 'ready' && o.status !== 'done' ? '<div class="card no-print" style="border-color:var(--warn)"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> Objednávka ještě není připravená – toto je jen náhled, dodací list dostane číslo při „Ukončeno – připraveno“.</div>' : ''}
+      ${o.status !== 'ready' && o.status !== 'done' ? '<div class="card no-print" style="border-color:var(--warn)"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg> ' + (sample ? 'Vzorky ještě nejsou připravené' : 'Objednávka ještě není připravená') + ' – toto je jen náhled, dodací list dostane číslo při „Ukončeno – připraveno“.</div>' : ''}
       <div class="invoice dl">
         <div class="inv-head">
-          <div><div class="inv-title">DODACÍ LIST</div><div class="inv-no">${esc(o.deliveryNo || 'náhled')}</div><div class="small">${whInfo(wh).flag} ${esc(whName(wh))} · objednávka ${esc(o.no)}</div><div class="dl-code"><svg id="dlBarcode"></svg></div></div>
-          <table class="inv-meta"><tr><td>Datum vystavení</td><td>${fmtDay(issue)}</td></tr><tr><td>Datum dodání</td><td>${fmtDay(issue)}</td></tr><tr><td>Objednávka</td><td>${esc(o.no)}</td></tr>${o.invoiceNo ? `<tr><td>Faktura</td><td>${esc(o.invoiceNo)}</td></tr>` : ''}${o.invoiceNote ? `<tr><td>Vaše objednávka</td><td>${esc(o.invoiceNote)}</td></tr>` : ''}</table>
+          <div><div class="inv-title">DODACÍ LIST${sample ? ' – VZORKY' : ''}</div><div class="inv-no">${esc(o.deliveryNo || 'náhled')}</div><div class="small">${whInfo(wh).flag} ${esc(whName(wh))} · ${docWord} ${esc(o.no)}</div><div class="dl-code"><svg id="dlBarcode"></svg></div></div>
+          <table class="inv-meta"><tr><td>Datum vystavení</td><td>${fmtDay(issue)}</td></tr><tr><td>Datum dodání</td><td>${fmtDay(issue)}</td></tr><tr><td>${sample ? 'Vzorky' : 'Objednávka'}</td><td>${esc(o.no)}</td></tr>${sample ? '<tr><td colspan="2" class="small">Vzorky zdarma, bez fakturace.</td></tr>' : ''}${o.invoiceNo ? `<tr><td>Faktura</td><td>${esc(o.invoiceNo)}</td></tr>` : ''}${o.invoiceNote ? `<tr><td>Vaše objednávka</td><td>${esc(o.invoiceNote)}</td></tr>` : ''}</table>
         </div>
         <div class="inv-parties">
           <div class="inv-party"><div class="inv-lbl">Dodavatel</div><strong>${esc(cfg.name || '—')}</strong><div>${esc(cfg.address || '').replace(/\n/g, '<br>')}</div>${cfg.ico ? `<div>IČO: ${esc(cfg.ico)}</div>` : ''}${cfg.dic ? `<div>DIČ / IČ DPH: ${esc(cfg.dic)}</div>` : ''}</div>
-          <div class="inv-party"><div class="inv-lbl">Odběratel / místo dodání</div><strong>${esc(o.customer || '—')}</strong><div>${esc(o.custAddress || '')}</div>${o.custIco ? `<div>IČO: ${esc(o.custIco)}</div>` : ''}${o.custDic ? `<div>DIČ / IČ DPH: ${esc(o.custDic)}</div>` : ''}</div>
+          <div class="inv-party"><div class="inv-lbl">${sample ? 'Příjemce vzorků' : 'Odběratel / místo dodání'}</div><strong>${esc(o.customer || '—')}</strong><div>${esc(o.custAddress || '')}</div>${o.custIco ? `<div>IČO: ${esc(o.custIco)}</div>` : ''}${o.custDic ? `<div>DIČ / IČ DPH: ${esc(o.custDic)}</div>` : ''}</div>
         </div>
         <table class="inv-table">
           <tr><th class="num">#</th><th>Položka</th><th>Šarže / trvanlivost</th><th class="num">Dodáno</th></tr>
@@ -2278,9 +2489,10 @@
           <div><div class="inv-lbl">Předal (dodavatel)</div><div class="dl-name">${esc(o.preparedBy || '')}</div><div class="dl-line">Datum a podpis</div></div>
           <div><div class="inv-lbl">Převzal (odběratel)</div><div class="dl-name">&nbsp;</div><div class="dl-line">Jméno, datum, podpis a razítko</div></div>
         </div>
+        ${sample ? `<div class="dl-qr"><div class="sample-qr">${sampleQrSvg(o)}</div><div class="small">Obsah zásilky je i v tomto QR kódu (stejný je na krabici). Naskenujte ho fotoaparátem v mobilu.</div></div>` : ''}
         <div class="inv-foot">Zboží převzato v pořádku, v uvedeném množství a bez viditelného poškození.${o.preparedBy ? `<div class="small muted">Vychystal: ${esc(o.preparedBy)}${o.preparedAt ? ' · ' + fmtDate(o.preparedAt) : ''}</div>` : ''}</div>
       </div>
-      <div class="row no-print" style="margin-top:14px"><button class="btn" id="dlPrint"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Tisknout / uložit PDF</button><button class="btn secondary" id="dlBilling"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Údaje odběratele</button><a class="btn secondary" href="#/objednavka?id=${o.id}">← Zpět na objednávku</a></div>
+      <div class="row no-print" style="margin-top:14px"><button class="btn" id="dlPrint"><svg class="ic" aria-hidden="true"><use href="#i-printer"/></svg> Tisknout / uložit PDF</button><button class="btn secondary" id="dlBilling"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg> Údaje odběratele</button><a class="btn secondary" href="#/objednavka?id=${o.id}">← Zpět na ${sample ? 'vzorky' : 'objednávku'}</a></div>
       <p class="muted small no-print">Dodací list je bez cen. Vytiskni ho 2× – jeden podepsaný zůstává u vás, druhý dostane odběratel.${notAll.length && (o.status === 'ready' || o.status === 'done') ? ` Pozor: některé položky nebyly dodány v plném objednaném množství.` : ''}</p>`;
     drawBarcode($('#dlBarcode', el), o.no);
     $('#dlPrint', el).onclick = () => window.print();
@@ -2302,6 +2514,18 @@
       'Obrazovka zčervená: bereš jiné zboží. Vrať ho na místo a potvrď.',
       'Zboží na kila: zvaž každý kus a zapiš váhu, součet spočítá aplikace.',
       'Když máš všechno, ťukni na zelené <b>Ukončeno – připraveno</b>.'] },
+    { id: 'vzorky', icon: 'sample', who: 'Kancelář a sklad', title: 'Poslat vzorky firmě', go: ['#/vzorky', 'Otevřít Vzorky'], steps: [
+      'Kancelář otevře <b>Vzorky</b> a klikne na <b>Nové vzorky</b>.',
+      'Vybere <b>firmu</b> z adresáře (stačí začít psát název) a přidá produkty stejně jako u objednávky, i s trvanlivostí.',
+      'Sklad vzorky vychystá v mobilu úplně stejně jako objednávku: ťuknout, naskenovat, u zboží na kila zvážit kusy.',
+      'Po <b>Ukončeno – připraveno</b> se vytiskne <b>Štítek na krabici</b> a <b>Dodací list</b>. Vzorky nemají cenu ani fakturu.',
+      'Na štítku je <b>QR kód</b> se seznamem všeho v krabici (EAN, počet, trvanlivost, LOT a cena bez DPH). Firma ho načte obyčejným fotoaparátem v mobilu.',
+      'Když krabice odejde, ťukni na <b>Odesláno / předáno</b>.'] },
+    { id: 'firmy', icon: 'building', who: 'Kancelář', title: 'Adresář firem', go: ['#/firmy', 'Otevřít Adresář firem'], steps: [
+      'V menu otevři <b>Adresář firem</b>. Firmy z dřívějších objednávek načteš tlačítkem <b>Načíst do adresáře</b>.',
+      '<b>Nová firma</b>: název, adresa, IČO, DIČ, kontakt a poznámka. Úprava nebo smazání: klikni na firmu.',
+      'V <b>Nové objednávce</b> a u <b>Vzorků</b> začni psát název firmy a vyber ji. Fakturační údaje se doplní samy.',
+      'Firma, kterou napíšeš do objednávky poprvé, se do adresáře přidá sama.'] },
     { id: 'paleta', icon: 'truck', who: 'Sklad a kancelář', title: 'Hotová paleta: štítek, místo, odvoz', go: ['#/sklad3d', 'Otevřít Sklad 3D'], steps: [
       'Po ukončení dostane objednávka <b>místo pro paletu</b> (P1–P12 vpředu, Z1–Z15 vzadu). Postav paletu přesně tam.',
       'Kancelář v objednávce vytiskne <b>Štítek na paletu</b>, <b>Dodací list</b> a <b>Fakturu</b>.',
@@ -3027,7 +3251,8 @@
 
   // ---------- Rychlý sken z horní lišty ----------
   async function quickScanHandle(code) {
-    const ord = state.orders.find(x => x.no === code.toUpperCase());
+    const vzNo = /^IMCO\b/i.test(code) && (code.match(/\bVZ-\d{4}-\d{4}\b/) || [])[0]; // QR ze štítku krabice se vzorky
+    const ord = state.orders.find(x => x.no === (vzNo || code.toUpperCase()));
     if (ord) { scanner.feedback(`Objednávka ${ord.no}`, true); await scanner.close(); location.hash = `#/objednavka?id=${ord.id}`; return; }
     const inb = state.inbound.find(x => x.no === code.toUpperCase());
     if (inb) { scanner.feedback(`Paleta ${inb.no}`, true); await scanner.close(); location.hash = `#/pocitat?id=${inb.id}`; return; }
@@ -3089,7 +3314,7 @@
           toast(`Nová paleta k příjmu: ${inboundTitle(row.data)}`, 5000); beep(true);
         }
         if (store === 'orders' && row.data && row.data.kind !== 'inbound' && row.data.status === 'new' && !state.orders.some(o => o.id === row.id)) {
-          toast(`Nová objednávka ${row.data.no} (${row.data.customer || 'bez odběratele'})`, 5000); beep(true);
+          toast(`${isSample(row.data) ? 'Nové vzorky' : 'Nová objednávka'} ${row.data.no} (${row.data.customer || 'bez odběratele'})`, 5000); beep(true);
         }
         clearTimeout(timer); timer = setTimeout(async () => { await loadAll(); if ($('#dlg').classList.contains('hidden') && $('#scanModal').classList.contains('hidden')) render(); }, 300);
       });

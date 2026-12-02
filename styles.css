@@ -593,3 +593,11 @@ details.adv > summary small { display: block; font-size: 14.5px; color: var(--mu
 details.pf-more { margin-bottom: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
 details.pf-more > summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 details.pf-more[open] > summary { margin-bottom: 6px; }
+
+/* Vzorky: QR kód obsahu krabice (štítek, detail, dodací list) */
+.sample-qr svg { width: 100%; max-width: 260px; height: auto; display: block; margin: 8px auto; background: #fff; }
+.label-card .sample-qr svg { max-width: 200px; margin: 8px 0; }
+.sample-label .label-items li { margin-bottom: 4px; }
+.sample-label .ean-bc { display: block; width: auto !important; max-width: 60mm; height: auto; margin: 2px 0 4px; }
+.dl-qr { display: flex; gap: 14px; align-items: center; margin-top: 12px; }
+.dl-qr .sample-qr svg { width: 38mm; max-width: 38mm; margin: 0; }
