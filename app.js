@@ -24,7 +24,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.15.1';
+  const APP_VERSION = '0.16.0';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -976,6 +976,51 @@
   $('#backdrop').onclick = () => { $('#sidenav').classList.remove('open'); $('#backdrop').classList.remove('open'); };
   const setTitle = (t) => { $('#pageTitle').textContent = t; document.title = `${t} · IMCO Sklad`; };
 
+  // ---------- Práce bez internetu (fronta změn, rozpory) ----------
+  const isOnline = () => !DB.sync || DB.sync.status().online;
+  const plural = (n, one, few, many) => n === 1 ? one : n >= 2 && n <= 4 ? few : many;
+  const changesText = (n) => `${n} ${plural(n, 'změna čeká', 'změny čekají', 'změn čeká')} na odeslání`;
+  /** Štítek nahoře: „Bez internetu · 3“, „Odesílám 3“, „Ke kontrole 1“. Když je vše odeslané, není vidět. */
+  function updateNetPill() {
+    const pill = $('#netPill'); if (!pill) return;
+    const st = DB.sync ? DB.sync.status() : null;
+    let cls = '', txt = '';
+    if (st && !st.online) { cls = 'off'; txt = 'Bez internetu' + (st.pending ? ` · ${st.pending}` : ''); }
+    else if (st && st.pending) { cls = 'busy'; txt = `Odesílám ${st.pending}`; }
+    if (st && st.conflicts) { if (!cls) cls = 'warn'; txt = (txt ? txt + ' · ' : '') + `Ke kontrole ${st.conflicts}`; }
+    pill.className = 'netpill ' + cls + (txt ? '' : ' hidden');
+    pill.title = st ? (st.online ? 'Připojeno' : 'Bez internetu: vše se ukládá do zařízení') + (st.pending ? ' · ' + changesText(st.pending) : '') : '';
+    pill.innerHTML = txt ? `${I(st.online ? 'cloud' : 'cloud-off')}<span>${esc(txt)}</span>` : '';
+  }
+  $('#netPill').onclick = () => { location.hash = '#/synchronizace'; };
+  const syncWhen = (ts) => ts ? new Date(ts).toLocaleString('cs-CZ', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  function conflictHtml(c) {
+    const btn = (action, text, kind = 'secondary') => `<button class="btn ${kind} sm" data-cid="${esc(c.id)}" data-cres="${action}">${text}</button>`;
+    const head = `<div class="sy-head"><strong>${esc(c.label || '')}</strong><span class="muted small">${syncWhen(c.opTs || c.ts)}</span></div>`;
+    let body = '', btns = '';
+    if (c.type === 'merge') {
+      body = `<p class="small">Ty a někdo další jste bez internetu změnili stejnou věc. Platí tvoje změna, to druhé se dá vrátit.</p>
+        <table class="sy-diff"><tr><th></th><th>Tvoje změna (platí)</th><th>Bylo v databázi</th></tr>${(c.fields || []).map(f => `<tr><td>${esc(f.label)}</td><td>${esc(SyncText.value(f.mine, f.path))}</td><td>${esc(SyncText.value(f.theirs, f.path))}</td></tr>`).join('')}</table>`;
+      btns = btn('ok', 'Ponechat moje', '') + btn('theirs', 'Vrátit to z databáze');
+    } else if (c.type === 'negative') {
+      body = `<p class="small">Ve skladu ${esc(c.wh)} je po sloučení stav <strong>${fmtQty(c.qty)} ${esc(c.unit || '')}</strong>. Stejné zboží vydalo bez internetu víc lidí, než ho bylo skladem. Zkontroluj ho inventurou.</p>`;
+      btns = `<a class="btn secondary sm" href="#/produkt?id=${esc(c.key)}">Otevřít produkt</a>` + btn('ok', 'Rozumím', '');
+    } else if (c.type === 'deleted') {
+      body = '<p class="small">Někdo tento záznam mezitím smazal, a tak se tvoje změna neuložila.</p>';
+      btns = btn('restore', 'Obnovit s mojí změnou') + btn('ok', 'Nechat smazané', '');
+    } else if (c.type === 'notDeleted') {
+      body = '<p class="small">Chtěl jsi to smazat, ale někdo to mezitím změnil, a tak to zůstalo.</p>';
+      btns = btn('delete', 'Přesto smazat', 'danger') + btn('ok', 'Nechat', '');
+    } else if (c.type === 'renumbered') {
+      body = `<p class="small">Doklad dostal nové číslo <strong class="mono">${esc(c.now)}</strong> místo <span class="mono">${esc(c.old)}</span>, protože stejné číslo mezitím použilo jiné zařízení. Pokud už je vytištěný štítek, dodací list nebo faktura, vytiskni je znovu.</p>`;
+      btns = btn('ok', 'Rozumím', '');
+    } else if (c.type === 'rejected') {
+      body = `<p class="small">Databáze změnu nepřijala: ${esc(c.message || '')}</p>`;
+      btns = btn('retry', 'Zkusit znovu') + btn('ok', 'Zahodit', 'danger');
+    }
+    return `<div class="sy-conflict ${c.type}">${head}${body}<div class="row">${btns}</div></div>`;
+  }
+
   // ---------- Přehled ----------
   routes['/'] = async (el) => {
     setTitle('Přehled');
@@ -1580,6 +1625,7 @@
   }
 
   async function aiParse({ text, image }) {
+    if (!isOnline()) throw new Error('bez internetu to nejde, zkus to po připojení');
     const catalog = state.products.map(p => ({ code: p.code, name: p.name, unit: p.unit }));
     const r = await DB.callFunction('parse-order', { text, image, products: catalog });
     if (r && r.error) throw new Error(r.error);
@@ -1679,7 +1725,7 @@
           $('#ofParse', card).onclick = async () => {
             const text = $('#ofText', card).value.trim(); if (!text) return toast('Nejdřív vlož text objednávky');
             busy(true);
-            try { applyParsed(ai ? await aiParse({ text }) : localParse(text), true); }
+            try { applyParsed(ai && isOnline() ? await aiParse({ text }) : localParse(text), true); }
             catch (err) { toast('AI selhalo: ' + err.message + ' – použito jednoduché rozpoznání', 4000); applyParsed(localParse(text), true); }
             busy(false);
           };
@@ -2333,7 +2379,17 @@
       '<b>Nahoře je modrá lišta „nová verze“:</b> ťukni na <b>Načíst</b>. Data zůstanou.',
       '<b>Písmo je malé:</b> Nastavení → Vzhled → Velikost písma.',
       '<b>Pracuješ v jiném skladu:</b> přepni CZ / SK tlačítkem nahoře.',
-      '<b>Nevíš si rady:</b> nic nemaž a zavolej Mikelovi. Všechno jde opravit.'] }
+      '<b>Nevíš si rady:</b> nic nemaž a zavolej Mikelovi. Všechno jde opravit.'] },
+    { id: 'bez-internetu', icon: 'cloud-off', who: 'Všichni', title: 'Práce bez internetu', go: ['#/synchronizace', 'Otevřít Práce bez internetu'], steps: [
+      'Když není wifi ani mobilní data, pracuj dál úplně normálně: vychystávání, příjem, inventura, škody, přesun i nová objednávka v kanceláři.',
+      'Nahoře se ukáže štítek <b>Bez internetu</b> a počet změn, které čekají na odeslání. Všechno je uložené v zařízení, nic se neztratí ani po zavření aplikace.',
+      'Jakmile je internet zpět, změny se odešlou samy ve stejném pořadí. Nemusíš nic mačkat.',
+      '<b>Pozor:</b> bez internetu nevidíš změny od ostatních. Nová objednávka od kanceláře se do mobilu dostane, až budou připojení oba.',
+      'Když dva lidé bez internetu změní stejnou věc, nic se nepřepíše. Ve štítku nahoře se objeví <b>Ke kontrole</b>. Klepni na něj a rozhodni, co platí.',
+      'Když stejné zboží vydá víc lidí, než ho bylo skladem, aplikace na to upozorní. Zkontroluj ho inventurou.',
+      'Číslo dokladu vytvořené bez internetu se může po připojení změnit, pokud stejné číslo mezitím použil někdo jiný. Štítky a faktury proto raději tiskni, až je štítek nahoře pryč.',
+      'Rozpoznání objednávky z fotky potřebuje internet. Text z e-mailu se rozpozná i bez něj.',
+      'Zařízení musí být aspoň jednou připojené a přihlášené, aby si data stáhlo. Neodhlašuj se, dokud nejsou změny odeslané.'] }
   ];
   routes['/navod'] = async (el, params) => {
     setTitle('Návod');
@@ -2349,6 +2405,38 @@
       </div>`;
     // otevřená je vždy jen jedna kapitola, ať je obrazovka přehledná
     $$('.guide-item', el).forEach(d => d.addEventListener('toggle', () => { if (d.open) $$('.guide-item', el).forEach(o => { if (o !== d) o.open = false; }); }));
+  };
+
+  // ---------- Práce bez internetu: co čeká na odeslání a co je ke kontrole ----------
+  routes['/synchronizace'] = async (el) => {
+    setTitle('Práce bez internetu');
+    const sy = DB.sync;
+    if (!sy) { el.innerHTML = `<div class="card"><h2>${I('cloud-off')} Práce bez internetu</h2><p>Toto zařízení pracuje bez společné databáze. Data jsou jen v něm a internet nepotřebuje.</p></div>`; return; }
+    const st = sy.status(); const ops = await sy.ops(); const cs = await sy.conflicts();
+    el.innerHTML = `
+      <div class="card sy-status ${st.online ? 'on' : 'off'}"><h2>${I(st.online ? 'cloud' : 'cloud-off')} ${st.online ? 'Připojeno' : 'Bez internetu'}</h2>
+        <p>${st.online ? (ops.length ? 'Odesílám změny do společné databáze.' : 'Všechno je odeslané do společné databáze.') : 'Pracuj dál normálně. Všechno se ukládá do tohoto zařízení a samo se odešle, až bude wifi nebo mobilní data.'}</p>
+        ${!st.online ? '<p class="muted small">Nové objednávky a změny od ostatních se sem dostanou až po připojení.</p>' : ''}
+        ${st.lastSync ? `<p class="muted small">Naposledy odesláno ${syncWhen(st.lastSync)}</p>` : ''}
+        <div class="row"><button class="btn" id="syNow">${I('refresh')} ${st.online ? 'Odeslat a načíst teď' : 'Zkusit připojení'}</button></div>
+      </div>
+      <div class="card"><h2>Čeká na odeslání ${ops.length ? `<span class="badge warn">${ops.length}</span>` : ''}</h2>
+        ${ops.length ? `<div class="sy-ops">${ops.map(op => `<div class="sy-op"><span>${esc(op.label || '')}</span><span class="muted small">${syncWhen(op.ts)}</span></div>`).join('')}</div>` : '<p class="muted">Nic nečeká.</p>'}
+      </div>
+      <div class="card"><h2>Ke kontrole ${cs.length ? `<span class="badge danger">${cs.length}</span>` : ''}</h2>
+        ${cs.length ? cs.map(conflictHtml).join('') : '<p class="muted">Nic. Když dva lidé bez internetu změní stejnou věc, objeví se to tady a rozhodneš, co platí.</p>'}
+      </div>`;
+    $('#syNow').onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      const ok = await sy.now();
+      if (ok) await loadAll();
+      toast(ok ? 'Odesláno a načteno' : 'Pořád bez internetu. Odešle se samo po připojení.', 3000); render();
+    };
+    $$('[data-cres]', el).forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try { await sy.resolve(b.dataset.cid, b.dataset.cres); await loadAll(); } catch (err) { toast('Nepodařilo se: ' + err.message, 4000); }
+      render();
+    });
   };
 
   // ---------- Historie ----------
@@ -2419,6 +2507,7 @@
     const size = document.documentElement.dataset.size || 'normal';
     const dbCard = `      <div class="card"><h2>Společná databáze (Supabase)</h2>
         <p class="muted small">Propojí kancelář (PC) a sklad (mobily): objednávky a stavy se sdílí živě. ${DB.mode === 'remote' ? `<span class="badge ok">připojeno</span> ${state.user ? 'jako ' + esc(state.user) : ''}` : '<span class="badge neutral">jen toto zařízení</span>'}</p>
+        ${DB.mode === 'remote' ? `<p class="small">${isOnline() ? '<span class="badge ok">online</span>' : '<span class="badge warn">bez internetu</span>'} ${DB.sync && DB.sync.status().pending ? changesText(DB.sync.status().pending) : 'vše odesláno'} · <a href="#/synchronizace">Práce bez internetu</a></p>` : ''}
         ${DB.mode === 'remote' ? `<div class="row">${can('admin') ? '<button class="btn secondary" id="sbUpload">Nahrát lokální data do databáze</button>' : ''}<button class="btn secondary" id="sbLogout">Odhlásit</button>${can('admin') ? '<button class="btn secondary" id="sbOff">Odpojit</button>' : ''}</div>`
           : `<p class="small">Toto zařízení teď pracuje jen samo pro sebe: objednávky z kanceláře se sem nedostanou a stavy se nesdílí. Klepni na Připojit a přihlas se svým účtem.</p>
           <div class="row"><button class="btn" id="sbConnect"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg> Připojit ke společné databázi</button></div>`}
@@ -2517,8 +2606,10 @@
     // Zařízení odpojené od společné databáze (třeba omylem přes „Pracovat bez společné databáze“) → zpět na výchozí projekt IMCO a přihlášení.
     const con = $('#sbConnect'); if (con) con.onclick = () => { DB.resetConfig(); location.reload(); };
     const off = $('#sbOff'); if (off) off.onclick = async () => { if (!await confirmDlg('Odpojit', 'Aplikace se vrátí k datům uloženým jen v tomto zařízení.', 'Odpojit')) return; await DB.signOut(); DB.setConfig(null); location.reload(); };
-    const lo = $('#sbLogout'); if (lo) lo.onclick = async () => { await DB.signOut(); location.reload(); };
-    const lo2 = $('#sbLogout2'); if (lo2) lo2.onclick = async () => { await DB.signOut(); location.reload(); };
+    /** Odhlášení s neodeslanými změnami: varovat, odešlou se až po dalším přihlášení. */
+    const logoutOk = async () => { const n = DB.sync ? DB.sync.status().pending : 0; return !n || confirmDlg('Neodeslané změny', `V zařízení ${changesText(n)}. Odešlou se až po dalším přihlášení na tomto zařízení. Odhlásit přesto?`, 'Odhlásit', true); };
+    const lo = $('#sbLogout'); if (lo) lo.onclick = async () => { if (!await logoutOk()) return; await DB.signOut(); location.reload(); };
+    const lo2 = $('#sbLogout2'); if (lo2) lo2.onclick = async () => { if (!await logoutOk()) return; await DB.signOut(); location.reload(); };
     if ($('#usersCard')) {
       const drawUsers = async () => {
         let users; try { users = await DB.listUsers(); } catch (err) { $('#usersList').innerHTML = `<span style="color:var(--danger)">Seznam účtů nejde načíst: ${esc(err.message)}</span>`; return; }
@@ -3093,6 +3184,22 @@
         }
         clearTimeout(timer); timer = setTimeout(async () => { await loadAll(); if ($('#dlg').classList.contains('hidden') && $('#scanModal').classList.contains('hidden')) render(); }, 300);
       });
+      // Práce bez internetu: štítek nahoře, hlášky při ztrátě / návratu spojení, po odeslání fronty načíst čerstvá data.
+      window.__imcoUser = state.user;
+      let syncTimer, wasOnline = isOnline();
+      const idle = () => $('#dlg').classList.contains('hidden') && $('#scanModal').classList.contains('hidden') && !$('.modal:not(.hidden):not(#dlg):not(#scanModal)');
+      DB.sync.on((ev) => {
+        updateNetPill();
+        const on = isOnline();
+        if (on !== wasOnline) { wasOnline = on; toast(on ? 'Internet je zpět. Odesílám změny.' : 'Bez internetu. Pracuj dál, vše se uloží do zařízení a odešle se samo.', 4000); }
+        if (ev.type === 'synced' || ev.type === 'online') {
+          clearTimeout(syncTimer);
+          syncTimer = setTimeout(async () => { await loadAll(); if (idle()) render(); }, 400);
+          if (ev.type === 'synced') { const st = DB.sync.status(); if (st.conflicts) toast(`Odesláno. Ke kontrole: ${st.conflicts} (klepni nahoře na štítek)`, 5000); }
+        } else if (ev.type === 'status' && currentRoute().path === '/synchronizace' && idle()) { clearTimeout(syncTimer); syncTimer = setTimeout(() => render(), 300); }
+      });
+      updateNetPill();
+      if (!isOnline()) toast('Bez internetu. Pracuješ s daty uloženými v zařízení.', 4000);
     }
     $$('[data-perm]').forEach(a => a.classList.toggle('hidden', !can(a.dataset.perm)));
     try { await loadAll(); } catch (err) { $('#view').innerHTML = `<div class="card"><h2>Nelze načíst data</h2><p>${esc(err.message)}</p><p class="muted small">Zkontroluj, že je v Supabase spuštěné <span class="mono">schema.sql</span>, nebo v Nastavení databázi odpoj.</p><a class="btn" href="#/nastaveni">Nastavení</a></div>`; }
