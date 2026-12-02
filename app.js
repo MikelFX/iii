@@ -27,7 +27,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.17.0';
+  const APP_VERSION = '0.18.0';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -108,7 +108,8 @@
     orders: ['admin', 'office'],    // nová objednávka, úprava, zrušení, kopie
     inbound: ['admin', 'office'],   // avíza palet pro slepý příjem (sklad je počítá bez očekávaných počtů)
     invoice: ['admin', 'office'],   // nastavení fakturace a tisk faktury
-    shared: ['admin', 'office'],    // společná nastavení aplikace, export dat
+    shared: ['admin', 'office'],
+    sections: ['admin', 'office'],  // mapa skladu: upravit sekce a přiřadit do nich produkty    // společná nastavení aplikace, export dat
     admin: ['admin']                // uživatelé a role, obnova zálohy, mazání dat, databáze
   };
   const can = (perm) => (PERMS[perm] || []).includes(state.role);
@@ -1089,7 +1090,7 @@
         </div>
         <div class="grid2" style="margin-top:12px">
           <div><label>Kategorie</label>${esc(p.category || '—')}</div>
-          <div><label>Umístění</label>${esc(p.location || '—')}</div>
+          <div><label>Sekce ve skladu</label>${secBadge(sectionOf(p, 'CZ'))}${stockOf(p, 'SK') > 0 ? ' ' + secBadge(sectionOf(p, 'SK')) : ''} ${can('sections') ? '<button class="btn sm secondary" id="pSec">Změnit</button>' : ''} <a class="small" href="#/mapa">mapa</a>${p.location ? `<div class="small muted">${esc(p.location)}</div>` : ''}</div>
           <div><label>Minimální zásoba</label>${p.minStock != null ? fmtQty(p.minStock) + ' ' + esc(p.unit) : '—'}</div>
           <div><label>Dodavatel</label>${esc(p.supplier || '—')}</div>
           ${can('prices') ? `<div><label>Cena bez DPH</label>${[p.price != null ? fmtQty(p.price) + ' Kč' : '', p.priceEur != null ? fmtQty(p.priceEur) + ' €' : ''].filter(Boolean).join(' · ') || '—'}${p.vat != null ? ` · DPH ${fmtQty(p.vat)} %` : ''}</div>` : ''}
@@ -1117,6 +1118,7 @@
         </table></div>` : '<div class="empty">Žádné pohyby.</div>'}
       </div>`;
     const pe = $('#pEdit'); if (pe) pe.onclick = async () => { await productForm(p); render(); };
+    const ps = $('#pSec'); if (ps) ps.onclick = async () => { if (await sectionAssignDialog(p)) render(); };
     $('#pAdjust').onclick = async () => {
       const q = await qtyDialog(p, { title: `Opravit stav – ${whName(state.wh)}`, defaultQty: s, extraHtml: `<p class="muted small">Zadej skutečný stav ve skladu ${esc(whName(state.wh))}. Rozdíl se zapíše jako korekce do historie.</p>` });
       if (q === null) return;
@@ -1243,7 +1245,7 @@
           const p = productById(it.productId); if (!p) return '';
           const have = stockOf(p, whFrom()); const warn = type !== 'receipt' && have < it.qty;
           return `<div class="item">
-            <div class="grow"><div class="name">${esc(p.name)}</div><div class="code mono">${esc(p.code)} · skladem ${fmtQty(have)} ${esc(p.unit)} (${esc(whFrom())})${warn ? ' <span class="badge danger">nedostatek</span>' : ''}${it.useBy ? ' · spotřeba do ' + fmtDay(it.useBy) : ''}${it.prodDate ? ' · výroba ' + fmtDay(it.prodDate) : ''}${it.lotNo ? ' · šarže ' + esc(it.lotNo) : ''}${it.ssccs && it.ssccs.length ? ` · <svg class="ic" aria-hidden="true"><use href="#i-package"/></svg> ${it.ssccs.length === 1 ? 'paleta' : it.ssccs.length + ' palety'}` : ''}</div></div>
+            <div class="grow"><div class="name">${esc(p.name)}</div><div class="small" style="margin:2px 0">${secBadge(sectionOf(p, type === 'transfer' ? whTo() : whFrom()))}</div><div class="code mono">${esc(p.code)} · skladem ${fmtQty(have)} ${esc(p.unit)} (${esc(whFrom())})${warn ? ' <span class="badge danger">nedostatek</span>' : ''}${it.useBy ? ' · spotřeba do ' + fmtDay(it.useBy) : ''}${it.prodDate ? ' · výroba ' + fmtDay(it.prodDate) : ''}${it.lotNo ? ' · šarže ' + esc(it.lotNo) : ''}${it.ssccs && it.ssccs.length ? ` · <svg class="ic" aria-hidden="true"><use href="#i-package"/></svg> ${it.ssccs.length === 1 ? 'paleta' : it.ssccs.length + ' palety'}` : ''}</div></div>
             <div class="qty-ctl"><button data-dec="${idx}">−</button><input type="number" step="any" min="0" data-qty="${idx}" value="${it.qty}"><button data-inc="${idx}">+</button></div>
             <button class="iconbtn" data-del="${idx}" title="Odebrat"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg></button>
           </div>`;
@@ -2059,7 +2061,7 @@
         return `<div class="order-item pick pick-${st} ${done ? 'done' : ''} ${canPick ? 'clickable' : ''}" data-row="${it.id}">
           <div class="pick-top">
             <div class="grow"><div class="name">${esc(it.name)}</div>
-              ${p ? `<div class="pick-meta"><span class="pick-loc">${I('pin')}${esc(p.location || 'bez umístění')}</span><span>Skladem ${fmtQty(stockOf(p, o.wh))} ${esc(p.unit)}</span></div><div class="pick-code">Kód <span class="mono">${esc(p.code)}</span></div>`
+              ${p ? `<div class="pick-meta">${secBadge(sectionOf(p, o.wh))}${p.location ? `<span class="pick-loc">${esc(p.location)}</span>` : ''}${!sectionOf(p, o.wh) && can('sections') ? `<button type="button" class="btn sm secondary" data-secas="${p.id}">Přiřadit sekci</button>` : ''}<span>Skladem ${fmtQty(stockOf(p, o.wh))} ${esc(p.unit)}</span></div><div class="pick-code">Kód <span class="mono">${esc(p.code)}</span></div>`
                 : `<div class="pick-meta"><span class="badge danger">není v katalogu</span>${it.raw ? `<span>${esc(it.raw)}</span>` : ''}</div>`}</div>
             <div class="qty-big">${fmtQty(it.qty)}<span>${esc(it.unit)}</span></div>
           </div>
@@ -2076,11 +2078,12 @@
       const bar = $('#ordBar', el); if (bar) bar.style.width = (o.items.length ? Math.round(100 * picked.length / o.items.length) : 0) + '%';
       $('#ordProgress', el).textContent = editable ? `Vychystáno ${picked.length} z ${o.items.length}` : '';
       $$('[data-row]', el).forEach(r => r.onclick = (e) => {
-        if (e.target.closest('[data-more]')) return;
+        if (e.target.closest('[data-more]') || e.target.closest('[data-secas]')) return;
         const it = o.items.find(i => i.id === r.dataset.row); if (!editable || !it || !it.productId) return;
         if (it.picked != null) rowMenu(it.id); else pickScan(o, it.id);
       });
       $$('[data-more]', el).forEach(b => b.onclick = () => rowMenu(b.dataset.more));
+      $$('[data-secas]', el).forEach(b => b.onclick = async (e) => { e.stopPropagation(); if (await sectionAssignDialog(productById(b.dataset.secas))) draw(); });
     };
     const rowMenu = async (itemId) => {
       const it = o.items.find(i => i.id === itemId); const p = productById(it.productId);
@@ -2526,6 +2529,186 @@
     $('#dlBilling', el).onclick = async () => { if (await billingDialog(o)) render(); };
   };
 
+  // ---------- Mapa skladu: sekce podle druhů sýrů (ne přesná místa) ----------
+  // Fyzicky jeden sklad (CZ) se dvěma řadami regálů. Na konci obou řad je oblast SK = zboží skladu SK v aplikaci.
+  // Uloženo v nastavení 'skladMapa': { sections: [{ id, row, label, items }], assign: { productId: sectionId } }.
+  const MAP_ROWS = [{ id: 'A', name: 'Levá řada' }, { id: 'B', name: 'Pravá řada' }];
+  const MAP_DEFAULT = { sections: [
+    { id: 'A1', row: 'A', label: 'A1', items: 'cheddar V, feta, LSM, halloumi' },
+    { id: 'A2', row: 'A', label: 'A2', items: 'Amsterdam, Basirone, Welcome plátky, Remberter, Oveja Curado 1,5 kg, Maasdam, Primadone' },
+    { id: 'A3', row: 'A', label: 'A3', items: 'Landan (druhy), Primadonna' },
+    { id: 'A4', row: 'A', label: 'A4', items: 'Grana Padano, Parmigiano Reggiano, Gran Spicco, mascarpone, Blu di Capra, Granello, Itálie' },
+    { id: 'A5', row: 'A', label: 'A5', items: 'těstoviny, gouda' },
+    { id: 'B1', row: 'B', label: 'B1', items: 'cheddar V, feta, LSM, halloumi' },
+    { id: 'B2', row: 'B', label: 'B2', items: 'Alpheaner, raclette, emmental, swiss, gruyère, comté, kostičky, Medusa' },
+    { id: 'B3', row: 'B', label: 'B3', items: 'cheddar 200 g, borůvky, plátky Pastor, papaya, kozí válce, ovčí válce' },
+    { id: 'B4', row: 'B', label: 'B4', items: 'válečky Soignon, pyramida Soignon, máslo, válec, popel válec, gorgonzola, Gormas' },
+    { id: 'B5', row: 'B', label: 'B5', items: "Le Rustique, St. Benoit, Saint Agur, Saint André, Leffond, P'tit, Roculons, Fourme d'Ambert, Chavroux, Richmonts, Bresse Bleu, Le Gourmand" }
+  ], assign: {} };
+  const SK_ZONE = 'SK';
+  const skladMapa = () => { const m = state.settings.skladMapa; return m && Array.isArray(m.sections) ? m : MAP_DEFAULT; };
+  async function saveMapa(m) { await setSetting('skladMapa', JSON.parse(JSON.stringify(m))); }
+  const mapSection = (id) => skladMapa().sections.find(s => s.id === id) || null;
+  /** Sekce produktu: zboží skladu SK leží v oblasti SK, zboží CZ podle přiřazení. */
+  function sectionOf(p, wh) {
+    if (!p) return null;
+    if (wh === 'SK') return { id: SK_ZONE, label: 'SK', items: 'Slovensko' };
+    const id = skladMapa().assign[p.id]; return id ? mapSection(id) : null;
+  }
+  const mapNorm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const MAP_STOP = new Set(['druhy', 'platky', 'valec', 'valce', 'valecky', 'kozi', 'ovci', 'saint', 'pyramida', 'popel']);
+  /** Jak dobře sedí jedno slovo ze sekce (např. „Grana Padano“) na název produktu. 0 = vůbec. */
+  function kwScore(kw, name) {
+    const kt = mapNorm(kw).split(' ').filter(Boolean), nt = mapNorm(name).split(' ').filter(Boolean);
+    if (!kt.length || !nt.length) return 0;
+    const ck = kt.join(''), cn = nt.join('');
+    const tokOk = (t) => nt.some(n => (t.length >= 4 ? n.startsWith(t) : n === t));
+    if ((ck.length >= 5 && cn.includes(ck)) || kt.every(tokOk)) return ck.length * 2;
+    let best = 0; kt.forEach(t => { if (t.length >= 5 && !MAP_STOP.has(t) && tokOk(t)) best = Math.max(best, t.length); });
+    return best;
+  }
+  /** Návrh sekce pro produkt podle názvu. */
+  function suggestSection(p) {
+    let best = null;
+    skladMapa().sections.forEach(s => String(s.items || '').split(',').forEach(kw => {
+      const sc = kwScore(kw, p.name); if (sc && (!best || sc > best.score)) best = { id: s.id, score: sc, kw: kw.trim() };
+    }));
+    return best;
+  }
+  function secBadge(sec, { none = 'bez sekce' } = {}) {
+    return sec ? `<span class="sec-badge${sec.id === SK_ZONE ? ' sk' : ''}">${I('pin')}Sekce ${esc(sec.label)}</span>` : `<span class="sec-badge none">${I('pin')}${esc(none)}</span>`;
+  }
+  /** Rychlé přiřazení sekce (Admin a kancelář). Vrací true, když se něco změnilo. */
+  async function sectionAssignDialog(p) {
+    const m = JSON.parse(JSON.stringify(skladMapa())); const cur = m.assign[p.id] || ''; const sug = suggestSection(p);
+    const r = await dialog(`
+      <div class="modal-head"><strong>Sekce pro ${esc(p.name)}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <p class="muted small" style="margin-top:0">Kde ve skladu CZ toto zboží leží. ${sug ? `Podle názvu navrhuji <strong>${esc(mapSection(sug.id).label)}</strong> (shoda „${esc(sug.kw)}“, zeleně orámovaná).` : 'Podle názvu nic nenavrhuji.'}</p>
+      <div class="sec-pick">${MAP_ROWS.map(row => `<div><div class="muted small">${esc(row.name)}</div>${m.sections.filter(s => s.row === row.id).map(s => `<button type="button" class="btn ${s.id === cur ? '' : 'secondary'} ${sug && sug.id === s.id && s.id !== cur ? 'sec-sug' : ''}" data-sec="${s.id}"><strong>${esc(s.label)}</strong><small>${esc(s.items)}</small></button>`).join('')}</div>`).join('')}</div>
+      <div class="row" style="justify-content:flex-end;margin-top:12px">${cur ? `<button type="button" class="btn danger" data-sec="">Odebrat ze sekce</button>` : ''}<button class="btn secondary" data-close>Zavřít</button></div>`, {
+      onOpen(card, close) { $$('[data-sec]', card).forEach(b => b.onclick = () => close({ sec: b.dataset.sec })); }
+    });
+    if (!r || r.sec === undefined) return false;
+    if (r.sec) m.assign[p.id] = r.sec; else delete m.assign[p.id];
+    await saveMapa(m); toast(r.sec ? `${p.name} → sekce ${mapSection(r.sec).label}` : 'Odebráno ze sekce'); return true;
+  }
+  async function sectionEditDialog(sec, rowId) {
+    const m = JSON.parse(JSON.stringify(skladMapa()));
+    const r = await dialog(`
+      <div class="modal-head"><strong>${sec ? 'Upravit sekci ' + esc(sec.label) : 'Nová sekce – ' + esc((MAP_ROWS.find(x => x.id === rowId) || {}).name || '')}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <form>
+        <div class="field"><label>Označení (krátce, např. A6)</label><input name="label" required maxlength="6" value="${esc(sec ? sec.label : rowId + (m.sections.filter(s => s.row === rowId).length + 1))}"></div>
+        <div class="field"><label>Co tam leží (oddělit čárkou)</label><textarea name="items" rows="4">${esc(sec ? sec.items : '')}</textarea></div>
+        <p class="muted small">Podle těchto slov aplikace navrhuje, které produkty do sekce patří.</p>
+        <div class="row" style="justify-content:space-between">${sec ? '<button type="button" class="btn danger" id="secDel">Smazat sekci</button>' : '<span></span>'}<span class="row"><button type="button" class="btn secondary" data-close>Zrušit</button><button class="btn">Uložit</button></span></div>
+      </form>`, { onOpen(card, close) { const d = $('#secDel', card); if (d) d.onclick = () => close({ del: true }); } });
+    if (!r) return false;
+    if (r.del) {
+      const n = Object.values(m.assign).filter(x => x === sec.id).length;
+      if (!await confirmDlg('Smazat sekci', `Sekce ${sec.label} se smaže${n ? ` a ${n} produktů bude bez sekce` : ''}.`, 'Smazat', true)) return false;
+      m.sections = m.sections.filter(s => s.id !== sec.id); Object.keys(m.assign).forEach(k => { if (m.assign[k] === sec.id) delete m.assign[k]; });
+    } else if (sec) { const s = m.sections.find(x => x.id === sec.id); s.label = r.label.trim() || s.label; s.items = r.items.trim(); }
+    else m.sections.push({ id: 'S' + uid().slice(0, 8), row: rowId, label: r.label.trim(), items: r.items.trim() });
+    await saveMapa(m); return true;
+  }
+  /** Hromadný návrh: nepřiřazené produkty → sekce podle názvu. Uloží jen to, co Admin nechá zaškrtnuté. */
+  async function sectionSuggestDialog() {
+    const m = JSON.parse(JSON.stringify(skladMapa()));
+    const rows = state.products.filter(p => !m.assign[p.id]).map(p => ({ p, s: suggestSection(p) })).sort((a, b) => (b.s ? 1 : 0) - (a.s ? 1 : 0) || a.p.name.localeCompare(b.p.name, 'cs'));
+    const opts = (sel) => `<option value="">— bez sekce —</option>${m.sections.map(s => `<option value="${s.id}" ${s.id === sel ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}`;
+    const r = await dialog(`
+      <div class="modal-head"><strong>Navrhnout sekce podle názvů</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <p class="muted small" style="margin-top:0">${rows.filter(x => x.s).length} z ${rows.length} produktů bez sekce má návrh. Zkontroluj, případně změň sekci, a ulož. Produkty bez návrhu zůstanou bez sekce, pokud jim sekci nevybereš.</p>
+      ${rows.length ? `<div class="list sug-list">${rows.map(({ p, s }) => `<label class="item sug-row"><input type="checkbox" data-ok="${p.id}" ${s ? 'checked' : ''}><div class="grow"><div class="name">${esc(p.name)}</div><div class="small muted">${s ? `shoda „${esc(s.kw)}“` : 'bez návrhu'}</div></div><select data-sel="${p.id}">${opts(s ? s.id : '')}</select></label>`).join('')}</div>` : '<div class="empty">Všechny produkty už sekci mají.</div>'}
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn secondary" data-close>Zrušit</button>${rows.length ? '<button class="btn" id="sugSave">Uložit přiřazení</button>' : ''}</div>`, {
+      onOpen(card, close) {
+        $$('[data-sel]', card).forEach(s => s.onchange = () => { $(`[data-ok="${s.dataset.sel}"]`, card).checked = !!s.value; });
+        const b = $('#sugSave', card); if (b) b.onclick = () => { const out = {}; $$('[data-ok]', card).forEach(c => { const v = $(`[data-sel="${c.dataset.ok}"]`, card).value; if (c.checked && v) out[c.dataset.ok] = v; }); close({ out }); };
+      }
+    });
+    if (!r || !r.out) return false;
+    const n = Object.keys(r.out).length; if (!n) return false;
+    Object.assign(m.assign, r.out); await saveMapa(m); toast(`Přiřazeno ${n} produktů`); return true;
+  }
+
+  let mapQ = '';
+  routes['/mapa'] = async (el) => {
+    setTitle('Mapa skladu');
+    const edit = can('sections');
+    const m = skladMapa();
+    const inSec = (id) => state.products.filter(p => m.assign[p.id] === id);
+    const skList = () => state.products.filter(p => stockOf(p, 'SK') > 0);
+    const unassigned = state.products.filter(p => !m.assign[p.id]);
+    const q = mapNorm(mapQ);
+    const hits = q ? state.products.filter(p => mapNorm(p.name).includes(q) || String(p.code).includes(mapQ.trim())) : [];
+    const hitSecs = new Set(); hits.forEach(p => { if (m.assign[p.id]) hitSecs.add(m.assign[p.id]); if (stockOf(p, 'SK') > 0) hitSecs.add(SK_ZONE); });
+    // když produkt nemá sekci, zvýrazni aspoň sekci, kam podle názvu patří, a sekce, jejichž popis hledané slovo obsahuje
+    if (q) m.sections.forEach(s => { if (mapNorm(s.items).includes(q)) hitSecs.add(s.id); });
+    const cls = (id) => (q ? (hitSecs.has(id) ? ' hit' : ' dim') : '');
+    const secCell = (s) => { const n = inSec(s.id).length; return `<button type="button" class="smap-sec${cls(s.id)}" data-secopen="${s.id}"><span class="smap-lbl">${esc(s.label)}</span><span class="smap-items">${esc(s.items || 'prázdná sekce')}</span><span class="smap-n">${n ? n + ' ' + (n === 1 ? 'produkt' : n < 5 ? 'produkty' : 'produktů') : 'zatím bez produktů'}</span></button>`; };
+    el.innerHTML = `
+      <div class="card smap-head">
+        <div class="field" style="margin:0"><label>Kde najdu…</label><input id="mapQ" type="search" placeholder="Napiš název sýra, např. gouda" value="${esc(mapQ)}" autocomplete="off"></div>
+        ${q ? `<div class="smap-res">${hits.length ? hits.slice(0, 12).map(p => { const s = m.assign[p.id] ? mapSection(m.assign[p.id]) : null; const sk = stockOf(p, 'SK') > 0; const sug = !s ? suggestSection(p) : null;
+            return `<div class="item clickable" data-pgo="${p.id}"><div class="grow"><div class="name">${esc(p.name)}</div><div class="small muted">${s ? '' : sug ? `bez sekce, podle názvu asi ${esc(mapSection(sug.id).label)}` : 'bez sekce'}</div></div>${s ? secBadge(s) : ''}${sk ? secBadge({ id: SK_ZONE, label: 'SK' }) : ''}</div>`; }).join('') : '<div class="muted small">Žádný produkt tohoto názvu.</div>'}</div>` : ''}
+      </div>
+      <div class="smap card">
+        <div class="smap-end">Konec skladu</div>
+        <div class="smap-grid">
+          ${MAP_ROWS.map(row => `<div class="smap-row">
+            <div class="smap-rowname">${esc(row.name)}</div>
+            <button type="button" class="smap-sec smap-sk${cls(SK_ZONE)}" data-secopen="${SK_ZONE}"><span class="smap-lbl">SK</span><span class="smap-items">Slovensko – zboží skladu SK</span><span class="smap-n">${skList().length} produktů skladem</span></button>
+            ${m.sections.filter(s => s.row === row.id).map(secCell).join('')}
+            ${edit ? `<button type="button" class="btn sm secondary smap-add" data-secadd="${row.id}">${I('plus')} Přidat sekci</button>` : ''}
+          </div>`).join('<div class="smap-aisle" aria-hidden="true"><span>ulička</span></div>')}
+        </div>
+      </div>
+      ${edit ? `<div class="card">
+        <h2>${I('pin')} Přiřazení produktů</h2>
+        <p class="muted small" style="margin-top:0">Sekci má ${state.products.length - unassigned.length} z ${state.products.length} produktů. Zboží skladu SK se ukazuje v oblasti SK samo.</p>
+        <div class="row"><button class="btn" id="mapSug" ${unassigned.length ? '' : 'disabled'}>${I('sparkles')} Navrhnout sekce podle názvů${unassigned.length ? ` (${unassigned.length} bez sekce)` : ''}</button></div>
+      </div>` : '<p class="muted small">Sekce a přiřazení produktů mění kancelář nebo Admin.</p>'}`;
+    const qi = $('#mapQ', el); let t;
+    qi.oninput = () => { clearTimeout(t); t = setTimeout(async () => { mapQ = qi.value; await render(); const n = $('#mapQ'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 250); };
+    $$('[data-pgo]', el).forEach(d => d.onclick = () => location.hash = `#/produkt?id=${d.dataset.pgo}`);
+    $$('[data-secadd]', el).forEach(b => b.onclick = async () => { if (await sectionEditDialog(null, b.dataset.secadd)) render(); });
+    const sg = $('#mapSug', el); if (sg) sg.onclick = async () => { if (await sectionSuggestDialog()) render(); };
+    $$('[data-secopen]', el).forEach(b => b.onclick = async () => { if (await sectionOpenDialog(b.dataset.secopen)) render(); });
+  };
+  /** Detail sekce: co v ní leží a kolik je skladem. */
+  async function sectionOpenDialog(id) {
+    const edit = can('sections'); const m = skladMapa();
+    const sk = id === SK_ZONE; const s = sk ? { id, label: 'SK', items: 'Slovensko – zboží skladu SK' } : mapSection(id); if (!s) return false;
+    const wh = sk ? 'SK' : 'CZ';
+    const list = (sk ? state.products.filter(p => stockOf(p, 'SK') > 0) : state.products.filter(p => m.assign[p.id] === id)).sort((a, b) => a.name.localeCompare(b.name, 'cs'));
+    const sug = !sk && edit ? state.products.filter(p => !m.assign[p.id]).filter(p => { const x = suggestSection(p); return x && x.id === id; }) : [];
+    let changed = false;
+    const r = await dialog(`
+      <div class="modal-head"><strong>Sekce ${esc(s.label)}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <p class="sec-items">${esc(s.items || '')}</p>
+      ${list.length ? `<div class="list" style="max-height:48vh;overflow:auto">${list.map(p => `<div class="item"><div class="grow clickable" data-pgo="${p.id}"><div class="name">${esc(p.name)}</div><div class="code mono">${esc(p.code)}</div></div><div class="num"><strong>${fmtQty(stockOf(p, wh))}</strong> <span class="small muted">${esc(p.unit)} ${wh}</span></div>${edit && !sk ? `<button class="iconbtn" data-unas="${p.id}" title="Odebrat ze sekce">${I('x')}</button>` : ''}</div>`).join('')}</div>`
+        : `<div class="empty small">${sk ? 'Ve skladu SK teď nic není.' : 'Do sekce zatím není přiřazený žádný produkt.'}</div>`}
+      ${sug.length ? `<div class="card" style="margin-top:10px"><strong>Podle názvu sem asi patří</strong><div class="list">${sug.map(p => `<div class="item"><div class="grow">${esc(p.name)}</div><button class="btn sm" data-as="${p.id}">Přiřadit</button></div>`).join('')}</div></div>` : ''}
+      <div class="row" style="justify-content:flex-end;margin-top:12px">
+        ${edit && !sk ? `<button type="button" class="btn secondary" id="secAddP">${I('plus')} Přidat produkt</button><button type="button" class="btn secondary" id="secEdit">${I('edit')} Upravit sekci</button>` : ''}
+        <button class="btn" data-close>Zavřít</button></div>`, {
+      onOpen(card, close) {
+        $$('[data-pgo]', card).forEach(d => d.onclick = () => { close(null); location.hash = `#/produkt?id=${d.dataset.pgo}`; });
+        $$('[data-unas]', card).forEach(b => b.onclick = () => close({ unas: b.dataset.unas }));
+        $$('[data-as]', card).forEach(b => b.onclick = () => close({ as: b.dataset.as }));
+        const a = $('#secAddP', card); if (a) a.onclick = () => close({ add: true });
+        const e = $('#secEdit', card); if (e) e.onclick = () => close({ edit: true });
+      }
+    });
+    if (!r) return changed;
+    const mm = JSON.parse(JSON.stringify(skladMapa()));
+    if (r.unas) { delete mm.assign[r.unas]; await saveMapa(mm); }
+    else if (r.as) { mm.assign[r.as] = id; await saveMapa(mm); }
+    else if (r.add) { const p = await pickProduct(); if (p) { mm.assign[p.id] = id; await saveMapa(mm); toast(`${p.name} → sekce ${s.label}`); } }
+    else if (r.edit) { await sectionEditDialog(s); return true; }
+    return (await sectionOpenDialog(id)) || true; // znovu otevřít s aktuálním obsahem
+  }
+
   // ---------- Návod (krátký návod pro všechny přímo v aplikaci) ----------
   const GUIDE = [
     { id: 'objednavka', icon: 'orders', who: 'Kancelář', title: 'Zadat objednávku', go: ['#/objednavky', 'Otevřít Objednávky'], steps: [
@@ -2559,6 +2742,13 @@
       'Kancelář v objednávce vytiskne <b>Štítek na paletu</b>, <b>Dodací list</b> a <b>Fakturu</b>.',
       'Kde která paleta stojí, ukáže <b>Sklad 3D</b>.',
       'Když paleta odjede, ťukni v objednávce na <b>Vydáno / předáno</b>. Místo se uvolní.'] },
+    { id: 'mapa', icon: 'pin', who: 'Všichni', title: 'Mapa skladu: kde co leží', go: ['#/mapa', 'Otevřít Mapu skladu'], steps: [
+      'V menu otevři <b>Mapa skladu</b>. Vidíš dvě řady regálů a v nich sekce <b>A1–A5</b> (levá řada) a <b>B1–B5</b> (pravá řada). U každé jsou napsané sýry, které tam leží.',
+      'Na konci obou řad je oblast <b>SK</b>: tam leží zboží slovenského skladu.',
+      'Do pole <b>Kde najdu…</b> napiš název sýra. Sekce, kde leží, se zvýrazní.',
+      'Ťukni na sekci a uvidíš, které produkty v ní jsou a kolik jich je skladem.',
+      'Při vychystávání a příjmu je u každé položky napsané <b>Sekce A4</b> a podobně. Tam jdi.',
+      'Kancelář a Admin: tlačítkem <b>Navrhnout sekce podle názvů</b> přiřadíš produkty hromadně, jednotlivě v sekci přes <b>Přidat produkt</b> nebo v kartě produktu přes <b>Změnit</b>. Text sekce upravíš přes <b>Upravit sekci</b>.'] },
     { id: 'prijem', icon: 'in', who: 'Sklad', title: 'Přijmout zboží', go: ['#/prijem', 'Otevřít Příjem'], steps: [
       'Otevři <b>Příjem</b> a zkontroluj nahoře sklad (CZ nebo SK).',
       'Ťukni na <b>Skenuj přijímané zboží</b> a naskenuj zboží nebo etiketu kartonu.',
@@ -3185,7 +3375,7 @@
           <button class="btn big" id="bcScan" style="width:100%"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg> Skenovat kartony</button>
         </div>
         <div class="list">${pids.map(pid => { const p = productById(pid); if (!p) return ''; const c = ownCount(pid); return `<div class="item">
-          <div class="grow"><div class="name">${esc(p.name)}${c.it ? '' : ' <span class="badge warn">není v avízu</span>'}</div><div class="code mono">${esc(p.code)}${p.location ? ' · ' + esc(p.location) : ''}</div></div>
+          <div class="grow"><div class="name">${esc(p.name)}${c.it ? '' : ' <span class="badge warn">není v avízu</span>'}</div><div class="small" style="margin:2px 0">${secBadge(sectionOf(p, o.wh))}</div><div class="code mono">${esc(p.code)}${p.location ? ' · ' + esc(p.location) : ''}</div></div>
           <div class="bc-count"><strong>${fmtQty(c.n)}</strong><span class="small muted">${esc(perLabel(c, p, c.n))}</span></div>
           <button class="btn sm secondary" data-man="${pid}" title="Přidat ručně"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> ručně</button></div>`; }).join('')}</div>
         <div class="sticky-actions">
