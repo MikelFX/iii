@@ -562,3 +562,4 @@ details.adv > summary small { display: block; font-size: 14.5px; color: var(--mu
 .sticky-actions .btn.big { box-shadow: 0 6px 18px rgba(16,24,40,.18); margin-bottom: 8px; }
 .order-more { margin-top: 6px; }
 @media (min-width: 1200px) { .pick-list { display: grid; grid-template-columns: 1fr 1fr; align-items: start; } }
+[data-perm].hidden { display: none; }
