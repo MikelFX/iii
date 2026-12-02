@@ -2,6 +2,26 @@
 -- Spusť celé v Supabase: SQL Editor → New query → vložit → upravit e-mail na řádku označeném >>> → Run.
 -- Skript jde spustit opakovaně (nic nesmaže, jen doplní / přepíše pravidla).
 
+-- 0) Základní tabulky aplikace (když už existují, nic se nezmění a data zůstanou).
+create table if not exists public.products  (id text primary key, data jsonb not null, updated_at timestamptz not null default now());
+create table if not exists public.movements (id text primary key, data jsonb not null, updated_at timestamptz not null default now());
+create table if not exists public.orders    (id text primary key, data jsonb not null, updated_at timestamptz not null default now());
+create table if not exists public.settings  (id text primary key, data jsonb,          updated_at timestamptz not null default now());
+create or replace function public.touch_updated_at() returns trigger language plpgsql as $$
+begin new.updated_at = now(); return new; end $$;
+do $$ declare t text;
+begin
+  foreach t in array array['products','movements','orders','settings'] loop
+    execute format('drop trigger if exists touch_%1$s on public.%1$s', t);
+    execute format('create trigger touch_%1$s before update on public.%1$s for each row execute function public.touch_updated_at()', t);
+    execute format('alter table public.%I enable row level security', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+  end loop;
+end $$;
+do $$ begin alter publication supabase_realtime add table public.products;  exception when duplicate_object then null; end $$;
+do $$ begin alter publication supabase_realtime add table public.movements; exception when duplicate_object then null; end $$;
+do $$ begin alter publication supabase_realtime add table public.orders;    exception when duplicate_object then null; end $$;
+
 -- 1) Tabulka rolí: každý účet má jednu roli. Nový účet má roli „none“ = nevidí nic, dokud mu Admin roli nepřidělí
 --    (Admin zakládá účty přímo v aplikaci: Nastavení → Uživatelé a role).
 create table if not exists public.user_roles (
