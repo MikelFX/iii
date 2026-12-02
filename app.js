@@ -24,7 +24,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.15.0';
+  const APP_VERSION = '0.15.1';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -61,7 +61,7 @@
         card = document.createElement('div'); card.className = 'modal-card';
         m.appendChild(card); document.body.appendChild(m);
       } else { m = base; card = $('#dlgCard'); }
-      card.innerHTML = html; m.classList.remove('hidden'); raiseLayer(m);
+      card.innerHTML = html; m.classList.remove('hidden'); raiseLayer(m); wireDates(card);
       let done = false;
       const close = (val) => {
         if (done) return; done = true;
@@ -69,11 +69,11 @@
         m.onclick = null; resolve(val);
       };
       m.onclick = (e) => { if (e.target === m) close(null); };
-      $$('[data-close]', card).forEach(b => b.onclick = () => close(b.dataset.close === 'ok' ? collect(card) : null));
+      $$('[data-close]', card).forEach(b => b.onclick = () => { if (b.dataset.close === 'ok' && !datesOk(card)) return; close(b.dataset.close === 'ok' ? collect(card) : null); });
       const f = $('form', card);
-      if (f) f.onsubmit = (e) => { e.preventDefault(); close(collect(card)); };
+      if (f) f.onsubmit = (e) => { e.preventDefault(); if (!datesOk(card)) return; close(collect(card)); };
       if (onOpen) onOpen(card, close);
-      const first = $('input:not([type=hidden]), select', card); if (first) setTimeout(() => { first.focus(); first.select && first.select(); }, 50);
+      const first = $('input:not([type=hidden]):not(.date-native), select', card); if (first) setTimeout(() => { first.focus(); first.select && first.select(); }, 50);
     });
   }
   function collect(card) {
@@ -215,6 +215,54 @@
   const fmtDay = (d) => d ? new Date(d + 'T00:00:00').toLocaleDateString('cs-CZ') : '';
   const daysTo = (d) => d ? Math.round((new Date(d + 'T00:00:00') - new Date(today() + 'T00:00:00')) / 86400000) : null;
   const addDays = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); }; // počítá v UTC, jinak by v ČR vyšel o den dřív
+  // ----- Zadávání data (trvanlivost, výroba): napsat „15.12.26“ nebo vybrat v kalendáři -----
+  const WEEKDAYS = ['neděle', 'pondělí', 'úterý', 'středa', 'čtvrtek', 'pátek', 'sobota'];
+  /** Z textu udělá 'YYYY-MM-DD'. Bere 15.12.2026, 15.12.26, 15/12, 15 12 26, 151226, 15122026 i 2026-12-15.
+   *  Bez roku: mode 'future' = nejbližší takový den dnes nebo později, 'past' = dnes nebo dřív. Vrací '' (prázdné) nebo null (neplatné). */
+  const parseDay = (txt, mode = 'future') => {
+    const s = String(txt || '').trim(); if (!s) return '';
+    let d, m, y;
+    const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (iso) [y, m, d] = iso.slice(1).map(Number);
+    else if (/^\d+$/.test(s)) { if (s.length === 4) { d = +s.slice(0, 2); m = +s.slice(2); } else if (s.length === 6 || s.length === 8) { d = +s.slice(0, 2); m = +s.slice(2, 4); y = +s.slice(4); } else return null; }
+    else { const p = s.split(/[\s.,/\-]+/).filter(Boolean); if (p.length < 2 || p.length > 3 || p.some(x => !/^\d+$/.test(x))) return null; [d, m, y] = p.map(Number); }
+    const t = today(), ty = Number(t.slice(0, 4));
+    const mk = (yy) => `${yy}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    if (y === undefined) { y = ty; if (mode === 'future' && mk(y) < t) y++; if (mode === 'past' && mk(y) > t) y--; }
+    else if (y < 100) y += 2000;
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1) return null;
+    const x = new Date(Date.UTC(y, m - 1, d)); if (x.getUTCMonth() !== m - 1) return null; // např. 31.2.
+    return mk(y);
+  };
+  const dayText = (v) => v ? fmtDay(v).replace(/\s/g, '') : '';
+  /** Pole pro datum: textové políčko (čísla) + tlačítko kalendáře. Hodnota jde ve skrytém poli `name` jako YYYY-MM-DD. */
+  const dateField = (name, value, label, { mode = 'future' } = {}) => `<div class="field datefield" data-mode="${mode}"><label>${label}</label>
+    <div class="date-row"><input class="date-text" data-date-text inputmode="decimal" autocomplete="off" placeholder="např. ${mode === 'past' ? '1.12.26' : '15.3.27'}" value="${esc(dayText(value))}">
+    <input type="hidden" name="${esc(name)}" value="${esc(value || '')}">
+    <span class="date-pick"><button type="button" class="iconbtn" tabindex="-1" title="Vybrat v kalendáři">${I('calendar')}</button><input type="date" class="date-native" tabindex="-1" aria-label="Kalendář" value="${esc(value || '')}"></span></div>
+    <div class="small date-out"></div></div>`;
+  /** Oživí všechna pole pro datum v okně. `field.setDate(v)` nastaví datum z kódu. */
+  function wireDates(card) {
+    $$('.datefield', card).forEach(f => {
+      const txt = $('[data-date-text]', f), hid = $('input[type=hidden]', f), nat = $('.date-native', f), out = $('.date-out', f), mode = f.dataset.mode;
+      const show = () => {
+        const v = parseDay(txt.value, mode); f.classList.toggle('bad', v === null);
+        if (v === null) { out.innerHTML = 'Tohle datum neznám. Napiš třeba <b>15.3.27</b> nebo vyber v kalendáři.'; return; }
+        if (!v) { out.textContent = ''; return; }
+        const n = daysTo(v), when = n === 0 ? 'dnes' : n > 0 ? `za ${n} ${n === 1 ? 'den' : n < 5 ? 'dny' : 'dní'}` : `před ${-n} ${-n === 1 ? 'dnem' : 'dny'}`;
+        out.innerHTML = `${WEEKDAYS[new Date(v + 'T00:00:00').getDay()]} ${fmtDay(v)} · ${when}${mode === 'future' && n < 0 ? ' <span class="badge danger">prošlé</span>' : ''}`;
+      };
+      const set = (v, fromUser) => { const old = hid.value; hid.value = v || ''; nat.value = v || ''; if (fromUser) f.dataset.touched = '1'; show(); if (old !== hid.value) hid.dispatchEvent(new Event('change')); };
+      txt.oninput = () => set(parseDay(txt.value, mode) || '', true);
+      txt.onblur = () => { const v = parseDay(txt.value, mode); if (v) txt.value = dayText(v); };
+      nat.onchange = () => { txt.value = dayText(nat.value); set(nat.value, true); };
+      $('.date-pick button', f).onclick = () => { try { nat.showPicker(); } catch { nat.focus(); nat.click(); } };
+      f.setDate = (v) => { txt.value = dayText(v); set(v, false); };
+      show();
+    });
+  }
+  /** Špatně napsané datum nepustí okno dál. */
+  const datesOk = (card) => { const bad = $('.datefield.bad [data-date-text]', card); if (bad) { bad.focus(); toast('Oprav datum – napiš třeba 15.3.27 nebo vyber v kalendáři.', 3500); return false; } return true; };
   const expiryBadge = (useBy) => { const n = daysTo(useBy); if (n === null) return ''; if (n < 0) return '<span class="badge danger">prošlé</span>'; if (n <= 7) return `<span class="badge warn">${n === 0 ? 'dnes' : n + ' dní'}</span>`; return `<span class="badge ok">${n} dní</span>`; };
   /** Šarže seřazené tak, aby se nejdřív vydávalo zboží s nejkratší trvanlivostí (FEFO). */
   const sortedBatches = (p, wh = state.wh) => (p.batches || []).filter(b => !wh || b.wh === wh).slice().sort((a, b) => ((a.useBy || '9999') < (b.useBy || '9999') ? -1 : (a.useBy || '9999') > (b.useBy || '9999') ? 1 : (a.receivedAt || 0) - (b.receivedAt || 0)));
@@ -699,13 +747,17 @@
         </div>
         <div class="grid2">
           <div class="field"><label>Hmotnost 1 ks (kg)</label><input name="weight" type="number" step="any" min="0" value="${esc(product.weight ?? '')}" placeholder="např. 1"></div>
-          <div class="field"><label>Trvanlivost (dní od data výroby)</label><input name="shelfLifeDays" type="number" min="0" value="${esc(product.shelfLifeDays ?? '')}" placeholder="např. 60"></div>
         </div>
         <div class="field"><label>Balení a další čárové kódy (kód kartonu + kolik kusů je uvnitř)</label>
           <div id="pkRows"></div>
           <div class="row" style="margin-top:6px"><button type="button" class="btn sm secondary" id="pkAdd"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Přidat kód balení</button><span class="muted small">Sken kartonu pak rovnou přičte celé balení.</span></div>
         </div>
-        ${product.id ? '' : `<div class="field"><label>Počáteční stav – ${esc(whName(state.wh))}</label><input name="stock" type="number" step="any" min="0" value="0"></div>`}
+        ${product.id ? '' : `<div class="grid2"><div class="field"><label>Počáteční stav – ${esc(whName(state.wh))}</label><input name="stock" type="number" step="any" min="0" inputmode="decimal" value="0"></div>
+          ${dateField('initUseBy', '', 'Spotřebujte do (u počátečního stavu)')}</div>`}
+        <details class="pf-more" ${product.shelfLifeDays ? 'open' : ''}><summary>Dopočítat trvanlivost z data výroby (nepovinné)</summary>
+          <p class="muted small">Datum trvanlivosti se zadává při příjmu zboží – stačí ho opsat z obalu. Pokud na obalu bývá jen datum výroby, vyplň tady, kolik dní zboží vydrží, a aplikace datum dopočítá sama.</p>
+          <div class="field"><label>Vydrží dní od výroby</label><input name="shelfLifeDays" type="number" min="0" inputmode="numeric" value="${esc(product.shelfLifeDays ?? '')}" placeholder="např. 60"></div>
+        </details>
         <div class="field"><label>Poznámka</label><textarea name="note" rows="2">${esc(product.note || '')}</textarea></div>
         <div class="row" style="justify-content:flex-end">
           ${product.id ? '<button type="button" class="btn danger" id="pfDelete">Smazat</button><span class="grow"></span>' : ''}
@@ -748,7 +800,8 @@
     if (!product.id) {
       // Počáteční stav jde do právě vybraného skladu (jako šarže bez data).
       const init = round3(Number(res.stock || 0)); setStockOf(p, state.wh, init);
-      if (init > 0) p.batches = [{ id: uid(), qty: init, prodDate: null, useBy: null, receivedAt: Date.now(), wh: state.wh }];
+      if (init > 0) p.batches = [{ id: uid(), qty: init, prodDate: null, useBy: res.initUseBy || null, receivedAt: Date.now(), wh: state.wh }];
+      if (res.initUseBy) p.lastUseBy = res.initUseBy;
     } else migrateProduct(p);
     const badPack = p.packs.find(k => !(k.qty > 0));
     if (badPack) { toast(`U balení s kódem ${badPack.code} chybí počet kusů.`, 3500); return productForm(p, { codeLocked }); }
@@ -817,9 +870,10 @@
         </div>` : `<div class="field"><label>Množství (${esc(product.unit)})</label><input name="qty" type="number" step="any" min="0" inputmode="decimal" value="${defaultQty}" required></div>`}
         ${lots && lots.length > 1 ? `<div class="field"><label>Trvanlivost ze skladu (která šarže se má vydat)</label><select name="lot">${lotOptions(product, wh, null, product.unit)}</select></div>` : ''}
         ${dates ? `<div class="grid2">
-          <div class="field"><label>Datum výroby</label><input name="prodDate" type="date" value="${esc(prodDate)}"></div>
-          <div class="field"><label>Spotřebujte do${product.shelfLifeDays ? ` (výroba + ${product.shelfLifeDays} dní)` : ''}</label><input name="useBy" type="date" value="${esc(useBy)}"></div>
+          ${dateField('useBy', useBy, 'Spotřebujte do / Minimální trvanlivost')}
+          ${dateField('prodDate', prodDate, 'Datum výroby (nepovinné)', { mode: 'past' })}
         </div>
+        ${product.shelfLifeDays ? `<p class="muted small" style="margin-top:-4px">Když zadáš jen datum výroby, trvanlivost se dopočítá (výroba + ${product.shelfLifeDays} dní).</p>` : ''}
         <div class="field"><label>Šarže / LOT</label><input name="lotNo" value="${esc(lotNo)}" placeholder="volitelné" autocomplete="off"></div>` : ''}
         <div class="row" style="justify-content:flex-end">
           <button type="button" class="btn secondary" data-close>Zrušit</button>
@@ -829,9 +883,8 @@
       onOpen(card) {
         if (pack) { const pk = $('[name=packs]', card), q = $('[name=qty]', card); pk.oninput = () => { q.value = round3(Number(String(pk.value).replace(',', '.')) * pack.qty); }; }
         if (!dates) return;
-        const pd = $('[name=prodDate]', card), ub = $('[name=useBy]', card);
-        pd.onchange = () => { if (pd.value && product.shelfLifeDays && !ub.dataset.touched) ub.value = addDays(pd.value, Number(product.shelfLifeDays)); };
-        ub.oninput = () => { ub.dataset.touched = '1'; };
+        const pd = $('[name=prodDate]', card), ubF = $('[name=useBy]', card).closest('.datefield');
+        pd.onchange = () => { if (pd.value && product.shelfLifeDays && !ubF.dataset.touched) ubF.setDate(addDays(pd.value, Number(product.shelfLifeDays))); };
       }
     });
     if (!res) return null;
@@ -1034,7 +1087,7 @@
           <div><label>Dodavatel</label>${esc(p.supplier || '—')}</div>
           ${can('prices') ? `<div><label>Cena bez DPH</label>${[p.price != null ? fmtQty(p.price) + ' Kč' : '', p.priceEur != null ? fmtQty(p.priceEur) + ' €' : ''].filter(Boolean).join(' · ') || '—'}${p.vat != null ? ` · DPH ${fmtQty(p.vat)} %` : ''}</div>` : ''}
           <div><label>Hmotnost 1 ks</label>${p.weight != null ? fmtQty(p.weight) + ' kg' : '—'}</div>
-          <div><label>Trvanlivost</label>${p.shelfLifeDays != null ? p.shelfLifeDays + ' dní od výroby' : '—'}</div>
+          <div><label>Trvanlivost</label>${p.shelfLifeDays != null ? p.shelfLifeDays + ' dní od výroby' : 'zadává se při příjmu'}</div>
           <div><label>Balení / další kódy</label>${(p.packs || []).length ? (p.packs || []).map(k => `<div><span class="mono">${esc(k.code)}</span> = ${fmtQty(k.qty)} ${esc(p.unit)}</div>`).join('') : '—'}</div>
           <div><label>Poznámka</label>${esc(p.note || '—')}</div>
         </div>
@@ -2257,7 +2310,7 @@
     { id: 'prijem', icon: 'in', who: 'Sklad', title: 'Přijmout zboží', go: ['#/prijem', 'Otevřít Příjem'], steps: [
       'Otevři <b>Příjem</b> a zkontroluj nahoře sklad (CZ nebo SK).',
       'Ťukni na <b>Skenuj přijímané zboží</b> a naskenuj zboží nebo etiketu kartonu.',
-      'Zadej počet a datum trvanlivosti. Z etikety dodavatele se vyplní samo.',
+      'Zadej počet a datum <b>Spotřebujte do</b>: stačí napsat čísla, třeba <b>15.3.27</b> nebo <b>150327</b>, nebo ťuknout na kalendář. Pod políčkem uvidíš celé datum a za kolik dní to je. Z etikety dodavatele se vyplní samo.',
       'Rozbité nebo zkažené kusy zapiš tlačítkem <b>Zapsat poškozené / zkažené z této dodávky</b>.',
       'Nakonec <b>Přijmout a uložit doklad</b>. Zboží přibude na skladě.'] },
     { id: 'palety', icon: 'package', who: 'Kancelář a sklad', title: 'Slepý příjem palety', go: ['#/palety', 'Otevřít Slepý příjem palet'], steps: [
@@ -2952,8 +3005,8 @@
           <div class="modal-head"><strong>Trvanlivost a šarže</strong><button class="iconbtn" data-close><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
           <p class="muted small" style="margin-top:0">Etikety neobsahovaly datum. Opiš ho z kartonu (nepovinné).</p>
           <form>${noDate.map(p => `<div class="card" style="padding:10px;margin-bottom:8px"><strong>${esc(p.name)}</strong>
-            <div class="grid2"><div class="field"><label>Datum výroby</label><input type="date" name="pd_${p.id}" value="${esc(p.lastProdDate || '')}"></div>
-            <div class="field"><label>Spotřebujte do</label><input type="date" name="ub_${p.id}" value="${esc(p.lastUseBy || '')}"></div></div>
+            <div class="grid2">${dateField('ub_' + p.id, p.lastUseBy || '', 'Spotřebujte do / Minimální trvanlivost')}
+            ${dateField('pd_' + p.id, p.lastProdDate || '', 'Datum výroby (nepovinné)', { mode: 'past' })}</div>
             <div class="field"><label>Šarže / LOT</label><input name="ln_${p.id}" autocomplete="off"></div></div>`).join('')}
           <div class="row" style="justify-content:flex-end"><button type="button" class="btn secondary" data-close>Zpět</button><button class="btn ok"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg> Naskladnit</button></div></form>`);
         if (!d) return;
