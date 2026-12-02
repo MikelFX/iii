@@ -108,8 +108,8 @@
     orders: ['admin', 'office'],    // nová objednávka, úprava, zrušení, kopie
     inbound: ['admin', 'office'],   // avíza palet pro slepý příjem (sklad je počítá bez očekávaných počtů)
     invoice: ['admin', 'office'],   // nastavení fakturace a tisk faktury
-    shared: ['admin', 'office'],
-    sections: ['admin', 'office', 'sklad'],  // mapa skladu: texty na regálech a zařazení sýrů (smí všichni)    // společná nastavení aplikace, export dat
+    shared: ['admin', 'office'],    // společná nastavení aplikace, export dat
+    sections: ['admin', 'office', 'sklad'],  // mapa skladu: texty na regálech a zařazení sýrů (smí všichni)
     admin: ['admin']                // uživatelé a role, obnova zálohy, mazání dat, databáze
   };
   const can = (perm) => (PERMS[perm] || []).includes(state.role);
