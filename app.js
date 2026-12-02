@@ -27,7 +27,7 @@
   const reasonInfo = (id) => DAMAGE_REASONS.find(r => r.id === id) || { id, icon: '<svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>', label: id || 'neuvedeno' };
   const reasonBadge = (id) => `<span class="badge reason-${esc(id)}">${reasonInfo(id).icon} ${esc(reasonInfo(id).label)}</span>`;
   const UNITS = ['ks', 'kg', 'g', 'l', 'ml', 'bal', 'krt', 'pal', 'm'];
-  const APP_VERSION = '0.17.0';
+  const APP_VERSION = '0.18.0';
 
   let toastTimer;
   /** Ikona z jednotné sady (symboly jsou v index.html). */
@@ -109,6 +109,7 @@
     inbound: ['admin', 'office'],   // avíza palet pro slepý příjem (sklad je počítá bez očekávaných počtů)
     invoice: ['admin', 'office'],   // nastavení fakturace a tisk faktury
     shared: ['admin', 'office'],    // společná nastavení aplikace, export dat
+    sections: ['admin', 'office', 'sklad'],  // mapa skladu: texty na regálech a zařazení sýrů (smí všichni)
     admin: ['admin']                // uživatelé a role, obnova zálohy, mazání dat, databáze
   };
   const can = (perm) => (PERMS[perm] || []).includes(state.role);
@@ -2526,6 +2527,184 @@
     $('#dlBilling', el).onclick = async () => { if (await billingDialog(o)) render(); };
   };
 
+  // ---------- Mapa skladu: jen orientační obrázek regálů se jmény sýrů ----------
+  // Není napojená na produkty, objednávky ani příjem. Fyzicky sklad CZ se dvěma řadami regálů,
+  // na konci obou řad je oblast SK (slovenské zboží). Texty regálů jsou v nastavení 'skladMapa': { sections: [{ id, row, label, items }] }.
+  const MAP_ROWS = [{ id: 'A', name: 'Levá řada' }, { id: 'B', name: 'Pravá řada' }];
+  const MAP_DEFAULT = { sections: [
+    { id: 'A1', row: 'A', label: 'A1', items: 'cheddar V, feta, LSM, halloumi' },
+    { id: 'A2', row: 'A', label: 'A2', items: 'Amsterdam, Basirone, Welcome plátky, Remberter, Oveja Curado 1,5 kg, Maasdam, Primadone' },
+    { id: 'A3', row: 'A', label: 'A3', items: 'Landan (druhy), Primadonna' },
+    { id: 'A4', row: 'A', label: 'A4', items: 'Grana Padano, Parmigiano Reggiano, Gran Spicco, mascarpone, Blu di Capra, Granello, Itálie' },
+    { id: 'A5', row: 'A', label: 'A5', items: 'těstoviny, gouda' },
+    { id: 'B1', row: 'B', label: 'B1', items: 'cheddar V, feta, LSM, halloumi' },
+    { id: 'B2', row: 'B', label: 'B2', items: 'Alpheaner, raclette, emmental, swiss, gruyère, comté, kostičky, Medusa' },
+    { id: 'B3', row: 'B', label: 'B3', items: 'cheddar 200 g, borůvky, plátky Pastor, papaya, kozí válce, ovčí válce' },
+    { id: 'B4', row: 'B', label: 'B4', items: 'válečky Soignon, pyramida Soignon, máslo, válec, popel válec, gorgonzola, Gormas' },
+    { id: 'B5', row: 'B', label: 'B5', items: "Le Rustique, St. Benoit, Saint Agur, Saint André, Leffond, P'tit, Roculons, Fourme d'Ambert, Chavroux, Richmonts, Bresse Bleu, Le Gourmand" }
+  ] };
+  const skladMapa = () => { const m = state.settings.skladMapa; return m && Array.isArray(m.sections) ? m : MAP_DEFAULT; };
+  async function saveMapa(m) { await setSetting('skladMapa', { sections: m.sections, place: m.place || {} }); }
+  /** Produkty položené na regálu (jen pro mapu a hledání, s objednávkami ani stavem skladu nesouvisí). */
+  /** Trvanlivosti produktu na skladě (oba sklady), bez prošlých a vyprodaných: [{ useBy, qty }]. */
+  function mapDates(p) {
+    const t = today(); const out = [];
+    (p.batches || []).forEach(b => { if (!(b.qty > 0) || (b.useBy && b.useBy < t)) return; const k = b.useBy || '-'; let l = out.find(x => x.k === k); if (!l) { l = { k, useBy: b.useBy || null, qty: 0 }; out.push(l); } l.qty = round3(l.qty + b.qty); });
+    return out.sort((a, b) => (a.useBy || '9999') < (b.useBy || '9999') ? -1 : 1);
+  }
+  const dKey = (p, k) => `d:${p.id}:${k}`;
+  /** Kde leží konkrétní trvanlivost: vlastní regál, jinak regál celého produktu ('' = výslovně nezařazeno). */
+  const dateRack = (place, p, k) => (dKey(p, k) in place ? place[dKey(p, k)] : place[p.id] || '');
+  const dateTxt = (d) => (d.useBy ? fmtDay(d.useBy) : 'bez data');
+  /** Produkty (a jejich trvanlivosti) ležící na regálu. */
+  function rackProducts(m, id) {
+    const place = m.place || {}; const out = [];
+    state.products.forEach(p => {
+      const ds = mapDates(p);
+      if (!ds.length) { if (place[p.id] === id) out.push({ p, dates: [] }); return; }
+      const here = ds.filter(d => dateRack(place, p, d.k) === id);
+      if (here.length) out.push({ p, dates: here });
+    });
+    return out.sort((a, b) => a.p.name.localeCompare(b.p.name, 'cs'));
+  }
+  const isPlaced = (place, p) => { const ds = mapDates(p); return ds.length ? ds.every(d => dateRack(place, p, d.k)) : !!place[p.id]; };
+  const rackLabel = (m, id) => (id === 'SK' ? 'SK' : ((m.sections.find(x => x.id === id) || {}).label || '?'));
+  /** Rychlé zařazení: seznam všech produktů jako tlačítka. Klik = dát na regál, znovu klik = sundat. Ukládá se hned. */
+  async function rackFillDialog(id) {
+    let onlyFree = false;
+    await dialog(`
+      <div class="modal-head"><strong>Sýry na regálu ${esc(rackLabel(skladMapa(), id))}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <p class="muted small" style="margin-top:0">Ťukni na název a celý produkt je na regálu. Leží-li některá trvanlivost jinde, ťukni jen na její datum. Druhým ťuknutím sundáš. Ukládá se hned.</p>
+      <input id="rfQ" type="search" placeholder="Hledat název nebo EAN" autocomplete="off">
+      <div class="row" style="margin:8px 0;gap:6px"><span class="chip active" data-rf="all">Všechny</span><span class="chip" data-rf="free">Jen nezařazené <b id="rfFree"></b></span><span class="grow"></span><span class="small muted" id="rfHere"></span></div>
+      <div class="rf-list" id="rfList"></div>
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-close>Hotovo</button></div>`, {
+      onOpen(card) {
+        const draw = () => {
+          const m = skladMapa(); const place = m.place || {};
+          const q = mapNorm($('#rfQ', card).value); const raw = $('#rfQ', card).value.trim();
+          const list = state.products.filter(p => (!onlyFree || !isPlaced(place, p)) && (!q || mapNorm(p.name).includes(q) || String(p.code).includes(raw)))
+            .sort((a, b) => a.name.localeCompare(b.name, 'cs'));
+          $('#rfFree', card).textContent = state.products.filter(p => !isPlaced(place, p)).length;
+          $('#rfHere', card).textContent = `Na regálu: ${rackProducts(m, id).length}`;
+          $('#rfList', card).innerHTML = list.map(p => {
+            const ds = mapDates(p); const own = place[p.id] === id && !ds.some(d => dKey(p, d.k) in place);
+            const at = place[p.id]; const any = ds.some(d => dateRack(place, p, d.k) === id);
+            return `<div class="rf-item${own ? ' on' : any ? ' part' : ''}">
+              <button type="button" class="rf-main" data-rp="${p.id}"><span class="rf-check">${own ? I('check') : any ? '–' : ''}</span><span class="rf-name">${esc(p.name)}</span>${at && at !== id ? `<span class="rf-at">je v ${esc(rackLabel(m, at))}</span>` : ''}</button>
+              ${ds.length ? `<div class="rf-dates">${ds.map(d => { const r = dateRack(place, p, d.k); return `<button type="button" class="rf-date${r === id ? ' on' : ''}" data-rd="${p.id}" data-k="${esc(d.k)}">${esc(dateTxt(d))} <small>${fmtQty(d.qty)} ${esc(p.unit)}</small>${r && r !== id ? ` <em>${esc(rackLabel(m, r))}</em>` : ''}</button>`; }).join('')}</div>` : ''}
+            </div>`; }).join('') || '<div class="empty small">Nic nenalezeno.</div>';
+          const save = async (fn) => { const m2 = JSON.parse(JSON.stringify(skladMapa())); m2.place = m2.place || {}; const msg = fn(m2.place); await saveMapa(m2); draw(); if (msg) toast(msg); };
+          // celý produkt: dát sem všechny trvanlivosti (nebo všechno sundat)
+          $$('[data-rp]', card).forEach(b => b.onclick = () => save(pl => {
+            const pr = productById(b.dataset.rp); const was = pl[pr.id]; const own = was === id && !Object.keys(pl).some(k => k.startsWith(`d:${pr.id}:`));
+            Object.keys(pl).forEach(k => { if (k.startsWith(`d:${pr.id}:`)) delete pl[k]; });
+            if (own) delete pl[pr.id]; else pl[pr.id] = id;
+            return was && was !== id && !own ? `Přesunuto z ${rackLabel(m, was)} na ${rackLabel(m, id)}` : '';
+          }));
+          // jedna trvanlivost
+          $$('[data-rd]', card).forEach(b => b.onclick = () => save(pl => {
+            const pr = productById(b.dataset.rd); const k = dKey(pr, b.dataset.k); const cur = dateRack(pl, pr, b.dataset.k);
+            if (cur === id) { if (pl[pr.id] === id) pl[k] = ''; else delete pl[k]; } else { if (pl[pr.id] === id) delete pl[k]; else pl[k] = id; }
+            return cur && cur !== id ? `Trvanlivost přesunuta z ${rackLabel(m, cur)} na ${rackLabel(m, id)}` : '';
+          }));
+        };
+        $('#rfQ', card).oninput = draw;
+        $$('[data-rf]', card).forEach(c => c.onclick = () => { onlyFree = c.dataset.rf === 'free'; $$('[data-rf]', card).forEach(x => x.classList.toggle('active', x === c)); draw(); });
+        draw();
+      }
+    });
+  }
+  const mapNorm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const mapItems = (s) => String(s.items || '').split(/,(?!\d)/).map(x => x.trim()).filter(Boolean);
+
+  async function sectionEditDialog(sec, rowId) {
+    const m = JSON.parse(JSON.stringify(skladMapa()));
+    const r = await dialog(`
+      <div class="modal-head"><strong>${sec ? 'Upravit regál ' + esc(sec.label) : 'Nový regál – ' + esc((MAP_ROWS.find(x => x.id === rowId) || {}).name || '')}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+      <form>
+        <div class="field"><label>Označení (krátce, např. A6)</label><input name="label" required maxlength="6" value="${esc(sec ? sec.label : rowId + (m.sections.filter(s => s.row === rowId).length + 1))}"></div>
+        <div class="field"><label>Co tam leží (jednotlivé sýry oddělit čárkou)</label><textarea name="items" rows="5">${esc(sec ? sec.items : '')}</textarea></div>
+        <div class="row" style="justify-content:space-between">${sec ? '<button type="button" class="btn danger" id="secDel">Smazat regál</button>' : '<span></span>'}<span class="row"><button type="button" class="btn secondary" data-close>Zrušit</button><button class="btn">Uložit</button></span></div>
+      </form>`, { onOpen(card, close) { const d = $('#secDel', card); if (d) d.onclick = () => close({ del: true }); } });
+    if (!r) return false;
+    if (r.del) {
+      if (!await confirmDlg('Smazat regál', `Regál ${sec.label} zmizí z mapy.`, 'Smazat', true)) return false;
+      m.sections = m.sections.filter(s => s.id !== sec.id); Object.keys(m.place || {}).forEach(k => { if (m.place[k] === sec.id) delete m.place[k]; });
+    } else if (sec) { const s = m.sections.find(x => x.id === sec.id); s.label = r.label.trim() || s.label; s.items = r.items.trim(); }
+    else m.sections.push({ id: 'S' + uid().slice(0, 8), row: rowId, label: r.label.trim(), items: r.items.trim() });
+    await saveMapa(m); toast('Mapa uložena'); return true;
+  }
+
+  let mapQ = '', mapZoom = Math.min(1, Math.max(0.5, Math.floor(((window.innerWidth || 1000) - 42) / 64) / 10)); // v mobilu se celý plán vejde na šířku
+  routes['/mapa'] = async (el) => {
+    setTitle('Mapa skladu');
+    const edit = can('sections');
+    const m = skladMapa();
+    const q = mapNorm(mapQ);
+    const place = m.place || {};
+    const pMatch = (p) => mapNorm(p.name).includes(q) || String(p.code) === mapQ.trim();
+    const racksAll = [{ id: 'SK' }, ...m.sections].map(s => ({ id: s.id, list: rackProducts(m, s.id) }));
+    const pHits = q ? racksAll.flatMap(r => r.list.filter(x => pMatch(x.p)).map(x => ({ ...x, rack: r.id }))) : [];
+    const hit = (s) => !!q && (mapNorm(s.items).includes(q) || mapNorm(s.label) === q || pHits.some(x => x.rack === s.id));
+    const skHit = !!q && (q === 'sk' || 'slovensko'.startsWith(q) || pHits.some(x => x.rack === 'SK'));
+    const unplaced = state.products.filter(p => !isPlaced(place, p)).length;
+    const dl = (x) => (x.dates.length ? ' · ' + x.dates.map(dateTxt).join(', ') : '');
+    const prodPlates = (id) => { const ps = (racksAll.find(r => r.id === id) || { list: [] }).list; if (!ps.length) return '';
+      const shown = q ? ps.filter(x => pMatch(x.p)) : ps.slice(0, 3); const more = ps.length - shown.length;
+      return shown.map(x => `<span class="rk-plate rk-prod${q ? ' on' : ''}">${esc(x.p.name)}${q ? `<small>${esc(dl(x))}</small>` : ''}</span>`).join('') + (more > 0 ? `<span class="rk-more">+ ${more} ${q ? 'dalších' : 'dalších produktů'}</span>` : ''); };
+    const anyHit = m.sections.some(hit) || skHit;
+    const cls = (h) => (q ? (h ? ' hit' : ' dim') : '');
+    const plate = (t) => `<span class="rk-plate${q && mapNorm(t).includes(q) ? ' on' : ''}">${esc(t)}</span>`;
+    const bay = (s) => `<div class="rk-bay${cls(hit(s))}" data-bay="${s.id}" role="button" tabindex="0">
+        <div class="rk-tag">${esc(s.label)}</div>
+        <div class="rk-shelves">${mapItems(s).map(plate).join('')}${prodPlates(s.id)}${!mapItems(s).length && !rackProducts(m, s.id).length ? '<span class="rk-empty">prázdný regál</span>' : ''}</div>
+      </div>`;
+    el.innerHTML = `
+      <div class="card rk-head">
+        <div class="field" style="margin:0"><label>Kde najdu…</label><input id="mapQ" type="search" placeholder="Napiš název sýra, např. gouda" value="${esc(mapQ)}" autocomplete="off"></div>
+        ${q ? `<p class="small" style="margin:8px 0 0">${anyHit ? 'Zvýrazněný regál: <strong>' + [...(skHit ? ['SK'] : []), ...m.sections.filter(hit).map(s => esc(s.label))].join(', ') + '</strong>' : 'Na žádném regálu takový název není.'}</p>
+          ${pHits.length ? `<div class="rk-found">${pHits.slice(0, 10).map(x => `<div><span>${esc(x.p.name)}${x.dates.length ? `<small class="muted"> · trvanlivost ${esc(x.dates.map(dateTxt).join(', '))}</small>` : ''}</span><strong>${esc(rackLabel(m, x.rack))}</strong></div>`).join('')}${pHits.length > 10 ? `<div class="muted small">a dalších ${pHits.length - 10}</div>` : ''}</div>` : ''}` : ''}
+      </div>
+      <div class="card rk-card">
+        <div class="rk-tools"><span class="muted small">Orientační mapa: podle jmen poznáš, ke kterému regálu jít.</span><span class="row" style="gap:6px"><button class="iconbtn" id="rkOut" aria-label="Zmenšit">−</button><button class="iconbtn" id="rkIn" aria-label="Zvětšit">+</button></span></div>
+        <div class="rk-scroll"><div class="rk-plan" style="--z:${mapZoom}">
+          <div class="rk-wall">Konec skladu</div>
+          <div class="rk-grid">
+            ${MAP_ROWS.map((row, i) => `${i ? '<div class="rk-aisle" aria-hidden="true"><span>ulička</span></div>' : ''}<div class="rk-row">
+              <div class="rk-rowname">${esc(row.name)}</div>
+              <div class="rk-rack">
+                <div class="rk-bay rk-sk${cls(skHit)}" data-bay="SK" role="button" tabindex="0"><div class="rk-tag">SK</div><div class="rk-shelves"><span class="rk-plate">Slovensko</span><span class="rk-plate">zboží skladu SK</span>${prodPlates('SK')}</div></div>
+                ${m.sections.filter(s => s.row === row.id).map(bay).join('')}
+              </div>
+              ${edit ? `<button type="button" class="btn sm secondary rk-add" data-secadd="${row.id}">${I('plus')} Přidat regál</button>` : ''}
+            </div>`).join('')}
+          </div>
+        </div></div>
+      </div>
+      ${edit ? `<div class="card"><h2>${I('pin')} Zařadit sýry na regály</h2>
+        <p style="margin-top:0">Nezařazeno: <strong>${unplaced}</strong> z ${state.products.length} produktů. Ťukni na regál v mapě a pak na <b>Přidat sýry</b>: ukáže se seznam všech produktů, stačí na ně klikat.</p>
+        <div class="rk-quick">${[{ id: 'SK', label: 'SK' }, ...m.sections].map(s => `<button type="button" class="btn secondary" data-fill="${s.id}">${esc(s.label)} <small>${rackProducts(m, s.id).length}</small></button>`).join('')}</div></div>` : ''}
+      <p class="muted small">${edit ? 'Texty na regálech a sýry na nich upravíš ťuknutím na regál.' : 'Co je na regálech, mění kancelář nebo Admin.'}</p>`;
+    $$('[data-fill]', el).forEach(b => b.onclick = async () => { await rackFillDialog(b.dataset.fill); render(); });
+    const qi = $('#mapQ', el); let t;
+    qi.oninput = () => { clearTimeout(t); t = setTimeout(async () => { mapQ = qi.value; await render(); const n = $('#mapQ'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } const h = $('.rk-bay.hit'); if (h) h.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' }); }, 250); };
+    const zoom = (d) => { mapZoom = Math.min(1.6, Math.max(0.5, Math.round((mapZoom + d) * 10) / 10)); $('.rk-plan', el).style.setProperty('--z', mapZoom); };
+    $('#rkIn', el).onclick = () => zoom(0.1); $('#rkOut', el).onclick = () => zoom(-0.1);
+    $$('[data-secadd]', el).forEach(b => b.onclick = async () => { if (await sectionEditDialog(null, b.dataset.secadd)) render(); });
+    $$('[data-bay]', el).forEach(b => b.onclick = async () => {
+      const id = b.dataset.bay; const s = id === 'SK' ? { id, label: 'SK', items: 'Slovensko, zboží skladu SK' } : m.sections.find(x => x.id === id); if (!s) return;
+      const r = await dialog(`
+        <div class="modal-head"><strong>Regál ${esc(s.label)}</strong><button class="iconbtn" data-close>${I('x')}</button></div>
+        <ul class="rk-list">${mapItems(s).map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+        ${rackProducts(m, id).length ? `<div class="muted small" style="margin-bottom:4px">Produkty na regálu (${rackProducts(m, id).length})</div><div class="rk-plist">${rackProducts(m, id).map(x => `<span>${esc(x.p.name)}${x.dates.length ? `<small> · ${esc(x.dates.map(d => dateTxt(d) + ' (' + fmtQty(d.qty) + ' ' + x.p.unit + ')').join(', '))}</small>` : ''}</span>`).join('')}</div>` : ''}
+        <div class="row" style="justify-content:flex-end;margin-top:12px">${edit ? `<button type="button" class="btn" id="bayFill">${I('plus')} Přidat sýry</button>` : ''}${edit && id !== 'SK' ? `<button type="button" class="btn secondary" id="bayEdit">${I('edit')} Upravit text</button>` : ''}<button class="btn secondary" data-close>Zavřít</button></div>`,
+        { onOpen(card, close) { const e = $('#bayEdit', card); if (e) e.onclick = () => close({ edit: true }); const f = $('#bayFill', card); if (f) f.onclick = () => close({ fill: true }); } });
+      if (r && r.fill) { await rackFillDialog(id); render(); }
+      else if (r && r.edit && await sectionEditDialog(s)) render();
+    });
+  };
+
   // ---------- Návod (krátký návod pro všechny přímo v aplikaci) ----------
   const GUIDE = [
     { id: 'objednavka', icon: 'orders', who: 'Kancelář', title: 'Zadat objednávku', go: ['#/objednavky', 'Otevřít Objednávky'], steps: [
@@ -2559,6 +2738,15 @@
       'Kancelář v objednávce vytiskne <b>Štítek na paletu</b>, <b>Dodací list</b> a <b>Fakturu</b>.',
       'Kde která paleta stojí, ukáže <b>Sklad 3D</b>.',
       'Když paleta odjede, ťukni v objednávce na <b>Vydáno / předáno</b>. Místo se uvolní.'] },
+    { id: 'mapa', icon: 'pin', who: 'Všichni', title: 'Mapa skladu: kde co leží', go: ['#/mapa', 'Otevřít Mapu skladu'], steps: [
+      'V menu otevři <b>Mapa skladu</b>. Uvidíš dvě řady regálů: <b>A1–A5</b> vlevo a <b>B1–B5</b> vpravo, mezi nimi uličku. Na každém regálu jsou napsané sýry, které tam leží.',
+      'Na konci obou řad je oblast <b>SK</b> se zbožím pro Slovensko.',
+      'Do pole <b>Kde najdu…</b> napiš název sýra. Regál, kde leží, se zvýrazní.',
+      'Mapu zvětšíš nebo zmenšíš tlačítky <b>+</b> a <b>−</b>, v mobilu ji posuneš prstem.',
+      'Mapa je jen orientační, s objednávkami ani stavem skladu nesouvisí.',
+      'Ťukni na regál a dej <b>Přidat sýry</b>. Ukáže se seznam všech produktů, stačí na ně klikat (klik = na regál, druhý klik = sundat). Filtr <b>Jen nezařazené</b> ukáže, co ještě zbývá.',
+      'Pod každým produktem jsou jeho <b>trvanlivosti</b> na skladě. Když stejný sýr s jiným datem leží jinde, ťukni jen na to datum. Při hledání se ukáže sýr, datum i regál. Prošlé a vyprodané se neukazují.',
+      'Text na regálu přepíšeš přes <b>Upravit text</b>.'] },
     { id: 'prijem', icon: 'in', who: 'Sklad', title: 'Přijmout zboží', go: ['#/prijem', 'Otevřít Příjem'], steps: [
       'Otevři <b>Příjem</b> a zkontroluj nahoře sklad (CZ nebo SK).',
       'Ťukni na <b>Skenuj přijímané zboží</b> a naskenuj zboží nebo etiketu kartonu.',
